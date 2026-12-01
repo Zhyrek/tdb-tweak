@@ -199,6 +199,11 @@ class CalibrationDialog(QDialog):
         self.x_unit = QComboBox()
         self.x_unit.addItems(U.X_UNITS)
         self.b = [QLineEdit() for _ in range(4)]
+        self.sec_T = QLineEdit()
+        self.sec_T.setPlaceholderText("any section")
+        self.sec_T.setToolTip("The temperature of the isothermal section the image shows: it is drawn on that "
+                              "section only (empty: on every section)")
+        self.sec_T_label = QLabel("Section temperature")
         self.b_labels = [QLabel(), QLabel()]
         self.mode = QComboBox()
         self.mode.addItem("Two points on each axis", "axes")
@@ -228,6 +233,7 @@ class CalibrationDialog(QDialog):
             elrow.addWidget(c)
         form.addRow("Elements", elrow)
         form.addRow("Temperature unit", self.t_unit)
+        form.addRow(self.sec_T_label, self.sec_T)
         form.addRow("Composition unit", self.x_unit)
         g = QGridLayout()
         g.addWidget(self.b_labels[0], 0, 0)
@@ -280,7 +286,7 @@ class CalibrationDialog(QDialog):
         self.mode.currentIndexChanged.connect(self._on_mode)
         for w in (self.t_unit, self.x_unit, *self.el):
             w.currentIndexChanged.connect(self._on_form)
-        for w in self.b:
+        for w in (*self.b, self.sec_T):
             w.editingFinished.connect(self._on_form)
         self.persp.toggled.connect(self._on_form)
         self.table.itemChanged.connect(self._on_table_edit)
@@ -327,6 +333,7 @@ class CalibrationDialog(QDialog):
         self.x_unit.setCurrentText(c.x_unit)
         for w, val in zip(self.b, c.bounds):
             w.setText(f"{val:g}")
+        self.sec_T.setText("" if c.section_T_K is None else f"{float(U.t_from_K(c.section_T_K, c.t_unit)):.6g}")
         self.mode.setCurrentIndex(0 if c.mode == "axes" else 1)
         self.persp.setChecked(c.perspective)
         self._building = False
@@ -338,7 +345,8 @@ class CalibrationDialog(QDialog):
         self.el[2].setVisible(k != "binary")
         self.el_labels[2].setVisible(k != "binary")
         self.mode.setEnabled(not tern)
-        self.t_unit.setEnabled(not tern)
+        self.sec_T.setVisible(tern)
+        self.sec_T_label.setVisible(tern)
         self.persp.setEnabled(self.cal.mode == "points")
         e = self.cal.elements + ["?", "?", "?"]
         if tern:
@@ -363,7 +371,11 @@ class CalibrationDialog(QDialog):
         c.kind = self.kind.currentData()
         n = 3 if c.kind != "binary" else 2
         c.elements = [cb.currentText() for cb in self.el[:n]]
-        c.t_unit = self.t_unit.currentText()
+        old_unit, c.t_unit = c.t_unit, self.t_unit.currentText()
+        T = _f(self.sec_T.text())
+        c.section_T_K = None if T is None else float(U.t_to_K(T, old_unit))
+        if c.section_T_K is not None and old_unit != c.t_unit:
+            self.sec_T.setText(f"{float(U.t_from_K(c.section_T_K, c.t_unit)):.6g}")
         c.x_unit = self.x_unit.currentText()
         vals = [_f(w.text()) for w in self.b]
         if all(v is not None for v in vals):

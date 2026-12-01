@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from PyQt6.QtCore import QSettings, Qt, QTimer
 from PyQt6.QtGui import QAction, QColor, QFont, QKeySequence, QShortcut
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
                              QDoubleSpinBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QListWidget,
                              QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
                              QSizePolicy, QSlider, QSpinBox, QTabWidget, QToolBar, QToolButton, QVBoxLayout,
@@ -295,6 +295,12 @@ class MainWindow(QMainWindow):
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
         self.canvas.mpl_connect("pick_event", self._on_pick)
+        from .abcompare import ABToggle, LABELS
+        self.ab = ABToggle(self.figure, self.canvas)
+        self.toolbar.addSeparator()
+        self.ab_btn = self.toolbar.addAction(LABELS["both"], self.toggle_ab)
+        self.ab_btn.setToolTip("Compare the computed diagram with the literature image: both → image only → "
+                               "TDB only (Ctrl+B). Switching reuses the drawn figure; nothing is mapped again.")
 
         central = QWidget()
         cl = QVBoxLayout(central)
@@ -309,7 +315,7 @@ class MainWindow(QMainWindow):
         # --- overlay docks ---
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_images_tab(), "Literature images")
-        self.tabs.addTab(self._build_zpf_tab(), "ZPF data")
+        self.tabs.addTab(self._build_zpf_tab(), "Data")
         self.opt = OptController(self)
         self.tabs.addTab(self.opt.panel, "Optimize")
         self.log = QPlainTextEdit()
@@ -382,6 +388,9 @@ class MainWindow(QMainWindow):
         w = QWidget()
         self.zpf_list = QListWidget()
         self.zpf_list.itemChanged.connect(self._on_zpf_toggled)
+        self.zpf_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.zpf_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.zpf_list.customContextMenuRequested.connect(self._data_menu)
         addf, addd, rem, clr = QPushButton("Files…"), QPushButton("Folder…"), QPushButton("Remove"), QPushButton("Clear")
         save_marked = QPushButton("Save marked points…")
         save_marked.setToolTip("Write the points marked with right-click ▸ Mark data point here as ESPEI ZPF datasets")
@@ -429,6 +438,13 @@ class MainWindow(QMainWindow):
         self._act(fm, "Save TDB", self.save_tdb, QKeySequence.StandardKey.Save)
         self._act(fm, "Save TDB As…", self.save_tdb_as, QKeySequence("Ctrl+Shift+S"))
         self._act(fm, "Save as Next Version", self.save_next_version, QKeySequence("Ctrl+Alt+V"))
+        self.tidy_act = self._act(fm, "Tidy Values When Saving", lambda on: self.settings.setValue("tidy_on_save", on))
+        self.tidy_act.setCheckable(True)
+        self.tidy_act.setChecked(str(self.settings.value("tidy_on_save", "false")).lower() == "true")
+        self.tidy_act.setToolTip("Round the values edited since opening to 5 significant figures before saving "
+                                 "(more where a term would move by over 0.5 J/mol at 1000 K); with data loaded, "
+                                 "roundings that change the ZPF or thermochemical score are left out. One undo step.")
+        fm.setToolTipsVisible(True)
         self._act(fm, "Show Changes…", self.show_changes, QKeySequence("Ctrl+D"))
         fm.addSeparator()
         self._act(fm, "Compare With TDB…", self.compare_with_tdb)
@@ -459,12 +475,14 @@ class MainWindow(QMainWindow):
         a.setVisible(False)
         self._act(vm, "Cancel Mapping", self.runner.cancel, QKeySequence("Esc"))
         self._act(vm, "Reset View", self.reset_view, QKeySequence("Ctrl+0"))
+        self._act(vm, "Compare With Image (A/B)", self.toggle_ab, QKeySequence("Ctrl+B"))
         self.ghost_act = self._act(vm, "Show Checkpoint Ghost", self.toggle_ghost, QKeySequence("Ctrl+G"))
         self.ghost_act.setCheckable(True)
         self.ghost_act.setChecked(True)
         self._act(vm, "Check for Artifacts", self.check_artifacts)
         self._act(vm, "Export Figure…", self.export_figure)
         hm = mb.addMenu("&Help")
+        self._act(hm, "Keyboard Shortcuts", self.show_shortcuts, QKeySequence("F1"))
         self._act(hm, "Open Log Folder", self.open_log_folder)
         self._act(hm, "About", lambda: QMessageBox.about(
             self, "tdb-tweak", f"tdb-tweak {__version__}\n\nHand-tune TDB parameters against a pycalphad map.\n"
@@ -510,6 +528,7 @@ class MainWindow(QMainWindow):
             self._log(f"warning: {w}")
         self._log(f"opened {path}: {len(doc.rows)} editable numbers, {len(doc.vvdefs)} VV symbols")
         self.params.set_document(doc, self.subsystem)
+        self._show_reference_column()
         self._fill_element_combos()
         self._update_title()
         self.stale = True
@@ -543,7 +562,64 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Save TDB as", self.doc.path or "", "TDB files (*.tdb)")
         return self._save_to(path) if path else False
 
+    def tidy_values(self) -> int:
+        """Round the edited values (File ▸ Tidy Values When Saving); returns how many changed."""
+        from . import tidy
+        cands = tidy.candidates(self.doc)
+        if not cands:
+            return 0
+        vals = self.doc.parameter_values()
+        changes = {r.symbol: v for r, v in cands if r.symbol in vals}
+        data = [d for d in self.zpf + self.thermo if d.enabled]
+        accepted = dict(changes)
+        if changes and data:
+            reqs = []
+            for g in [self.diagram_settings()] + [v_.settings for v_ in self.views]:
+                rq, _ = self.request_from_settings(g)
+                if rq is not None and tuple(rq.elements) not in {tuple(x.elements) for x in reqs} and \
+                        all(e in self.subsystem for e in rq.elements):
+                    reqs.append(rq)
+            if reqs:
+                from PyQt6.QtCore import QEventLoop
+                self.runner.cancel()
+                loop, box = QEventLoop(), {}
+                tid = self.runner.submit_task("tidy", self.doc.compute_text(), list(vals), vals, reqs[0],
+                                              {"requests": reqs, "changes": changes, "zpf": self.zpf,
+                                               "thermo": self.thermo})
+
+                def got(t, res):
+                    if t == tid:
+                        box["res"] = res
+                        loop.quit()
+                self.runner.task_ready.connect(got)
+                QTimer.singleShot(180000, loop.quit)
+                self.statusBar().showMessage("Tidying values (checking the data scores)…")
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    loop.exec()
+                finally:
+                    QApplication.restoreOverrideCursor()
+                    self.runner.task_ready.disconnect(got)
+                res = box.get("res")
+                if isinstance(res, tuple):
+                    accepted = res[0]
+                else:
+                    self._log(f"tidy: could not check the scores ({res or 'timed out'}): values left as they are")
+                    return 0
+        pairs = [(r, v) for r, v in cands if r.symbol not in changes or r.symbol in accepted]
+        if pairs:
+            self.params.use_values(pairs, "tidy values")
+        kept = len(cands) - len(pairs)
+        self._log(f"tidy: rounded {len(pairs)} value{'s' if len(pairs) != 1 else ''} to 5 significant figures" +
+                  (f"; {kept} left as they were (rounding them changes the data scores)" if kept else ""))
+        return len(pairs)
+
     def _save_to(self, path: str) -> bool:
+        if self.tidy_act.isChecked():
+            try:
+                self.tidy_values()
+            except Exception as ex:
+                self._log(f"tidy failed: {ex}")
         try:
             n = self.doc.modified_count()
             self.doc.save(path)
@@ -553,6 +629,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Save TDB", str(ex))
             return False
         self.params.rebuild()
+        self._show_reference_column()
         self._update_title()
         self._log(f"saved {n} changed values to {path}")
         self.statusBar().showMessage(f"Saved {path}", 5000)
@@ -1000,11 +1077,20 @@ class MainWindow(QMainWindow):
             self.state_lbl.setText("<span style='color:#c77700'>● not mapped with these settings/values — F5</span>")
 
     # ===================================================================================== plotting
+    @staticmethod
+    def _image_on_view(c: Calibration, view: View) -> bool:
+        """True when a visible image belongs to this diagram (a ternary image: to this isothermal section)."""
+        if not c.visible or c.kind != view.kind or tuple(c.elements) != tuple(view.elements):
+            return False
+        if c.kind == "ternary" and c.section_T_K is not None and abs(c.section_T_K - view.temperature) > 0.01:
+            return False
+        return True
+
     def _visible_images(self, view: View):
         out, skipped = [], []
         for e in self.images:
             c = e.cal
-            if not c.visible or c.kind != view.kind or tuple(c.elements) != tuple(view.elements):
+            if not self._image_on_view(c, view):
                 continue
             if c.kind != "ternary" and c.t_unit != view.t_unit:
                 skipped.append(os.path.basename(c.image_path))
@@ -1066,7 +1152,9 @@ class MainWindow(QMainWindow):
         symbols = sorted(n for n in self.doc.vvdefs if n not in self.doc.locked and
                          any(r.symbol == n for r in self.doc.rows_in(self.subsystem)))
         default_ds = os.path.dirname(os.path.dirname(self.zpf[0].path)) if self.zpf else ""
-        dlg = EspeiDialog(self.doc.render(), symbols, default_ds, self)
+        overrides = {d.path: {"weight": d.weight, "enabled": d.enabled} for d in self.zpf + self.thermo
+                     if os.path.exists(d.path) and (d.weight != getattr(d, "file_weight", 1.0) or not d.enabled)}
+        dlg = EspeiDialog(self.doc.render(), symbols, default_ds, self, overrides=overrides)
         dlg.resultReady.connect(self._apply_espei)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dlg.show()
@@ -1114,6 +1202,20 @@ class MainWindow(QMainWindow):
         if req is None or req.kind != "binary":
             return
         self._open_plot(GxWindow(req, T, self.colors, self.t_unit.currentText(), self))
+
+    def open_thermo(self, T: float):
+        """A thermochemical property of the phases across the binary at T, with the loaded data."""
+        from .plotwin import ThermoWindow
+        from .thermo import plottable_outputs
+        req = self.build_request()
+        if req is None or req.kind != "binary":
+            return
+        outs = plottable_outputs(self.thermo, req.elements[:2]) or ["HM_MIX", "HM_FORM", "SM_MIX"]
+        outs = sorted(outs, key=lambda o: (o != "HM_MIX", o))
+        win = ThermoWindow(req, T, outs, lambda: [d for d in self.thermo if d.enabled], self.colors,
+                           self.t_unit.currentText(), self)
+        win.refresh = lambda: self._submit_plot(win)
+        self._open_plot(win)
 
     def open_step(self, comp: Dict[str, float]):
         from .plotwin import StepWindow
@@ -1241,7 +1343,9 @@ class MainWindow(QMainWindow):
             return
         self.ghost_on = True
         self.ghost_act.setChecked(True)
-        self._log(f"comparing with {path}: it is drawn as the grey ghost")
+        self._show_reference_column()
+        self._log(f"comparing with {path}: it is drawn as the grey ghost; its values are in the table's "
+                  f"Reference column")
         req = self.build_request()
         if req is not None:
             self._queue_ghost(req)
@@ -1249,8 +1353,17 @@ class MainWindow(QMainWindow):
                 self._next_in_queue()
         self.replot()
 
+    def _show_reference_column(self):
+        from .tdbmodel import ReferenceValues
+        if self.reference is None or self.doc is None:
+            self.params.set_reference(None)
+            return
+        self.params.set_reference(ReferenceValues(self.doc, self.reference),
+                                  os.path.basename(self.reference.path or "reference"))
+
     def stop_comparing(self):
         self.reference = None
+        self._show_reference_column()
         self._log("stopped comparing: the ghost shows the checkpoint again")
         self.replot()
 
@@ -1305,6 +1418,7 @@ class MainWindow(QMainWindow):
                 self._zoom = cur                           # the user zoomed or panned since the last draw
         limits = self._zoom
         images = self._visible_images(view)
+        self._mark_image_list()
         try:
             ghost = self._ghost_result(self.build_request())
             ax, self._zpf_artists = draw_all(self.figure, view, res, self.zpf, images, self.colors, limits,
@@ -1321,6 +1435,8 @@ class MainWindow(QMainWindow):
                 ax.set_xlim(x0, x1)
                 ax.set_ylim(y0, y1)
         self.opt.draw_overlay(ax)
+        self.ab.apply()
+        self._update_ab_button()
         src = self._ghost_source(self.build_request())
         if src is not None and self._ghost_result(self.build_request()) is not None:
             ax.text(0.01, 0.01, f"grey: {src[3]}", transform=ax.transAxes, fontsize=8, color="#888", zorder=10)
@@ -1328,6 +1444,16 @@ class MainWindow(QMainWindow):
         self._view_key = key
         self.toolbar.update()
         self.canvas.draw_idle()
+
+    def toggle_ab(self):
+        """Both → literature image only → computed diagram only (from the drawn figure: no mapping)."""
+        if self.ab.cycle() is None:
+            self.statusBar().showMessage("No literature image on this diagram to compare with.", 4000)
+        self._update_ab_button()
+
+    def _update_ab_button(self):
+        from .abcompare import LABELS
+        self.ab_btn.setText(LABELS[self.ab.mode])
 
     def _axes_limits(self):
         if not self.figure.axes:
@@ -1613,6 +1739,7 @@ class MainWindow(QMainWindow):
                 cal.mode = "points"
                 full = 100.0 if cal.x_unit.endswith("%") else 1.0
                 cal.bounds = [0.0, full, 0.0, full]
+                cal.section_T_K = self._T_K(self.tsec)             # this isothermal section only
             else:
                 full = 100.0 if cal.x_unit.endswith("%") else 1.0
                 cal.bounds = [0.0, full, float(self.tmin.value()), float(self.tmax.value())]
@@ -1621,6 +1748,8 @@ class MainWindow(QMainWindow):
             if not dlg.exec():
                 return
             cal = dlg.cal
+        elif cal.kind == "ternary" and cal.section_T_K is None and self.kind.currentData() == "ternary":
+            cal.section_T_K = self._T_K(self.tsec)                 # an older calibration: this section
         cal.image_path = os.path.abspath(cal.image_path)
         self.images.append(ImageEntry(cal))
         self._refresh_image_list(select=len(self.images) - 1)
@@ -1653,14 +1782,42 @@ class MainWindow(QMainWindow):
             c = e.cal
             label = f"{os.path.basename(c.image_path)}  —  {'-'.join(x.capitalize() for x in c.elements)} " \
                     f"{c.kind}, {c.x_unit}" + ("" if c.kind == "ternary" else f", {c.t_unit}")
+            if c.kind == "ternary" and c.section_T_K is not None:
+                tu = self.t_unit.currentText()
+                label += f", {float(U.t_from_K(c.section_T_K, tu)):.6g} {tu}"
             it = QListWidgetItem(label)
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             it.setCheckState(Qt.CheckState.Checked if c.visible else Qt.CheckState.Unchecked)
             it.setToolTip(c.image_path)
             self.img_list.addItem(it)
         self.img_list.blockSignals(False)
+        self._mark_image_list()
         if select is not None:
             self.img_list.setCurrentRow(select)
+
+    def _mark_image_list(self):
+        """Grey the images that belong to another diagram or isothermal section than the one shown."""
+        if not hasattr(self, "img_list") or self.doc is None:
+            return
+        view = self.current_view()
+        grey = self.palette().color(self.palette().ColorGroup.Disabled, self.palette().ColorRole.Text)
+        normal = self.palette().color(self.palette().ColorRole.Text)
+        self.img_list.blockSignals(True)          # (item changes would read as check-box clicks)
+        try:
+            for i, e in enumerate(self.images):
+                it = self.img_list.item(i)
+                if it is None:
+                    continue
+                c = e.cal
+                here = c.kind == view.kind and tuple(c.elements) == tuple(view.elements) and not (
+                    c.kind == "ternary" and c.section_T_K is not None
+                    and abs(c.section_T_K - view.temperature) > 0.01)
+                it.setForeground(normal if here else grey)
+                it.setToolTip(c.image_path + ("" if here else
+                                              "\n(another diagram or section: check it to switch there)"))
+        finally:
+            self.img_list.blockSignals(False)
+        self.img_list.viewport().update()
 
     def _on_image_toggled(self, item: QListWidgetItem):
         i = self.img_list.row(item)
@@ -1700,6 +1857,10 @@ class MainWindow(QMainWindow):
             c.blockSignals(False)
         if cal.kind != "ternary":
             self.t_unit.setCurrentText(cal.t_unit)
+        elif cal.section_T_K is not None:
+            self.tsec.blockSignals(True)
+            self.tsec.setValue(float(U.t_from_K(cal.section_T_K, self.t_unit.currentText())))
+            self.tsec.blockSignals(False)
         self.x_unit.setCurrentText(cal.x_unit)
         self._view_key = None
         self._on_elements_changed()
@@ -1788,6 +1949,53 @@ class MainWindow(QMainWindow):
         self._refresh_zpf_list()
         self.replot()
 
+    def _data_menu(self, pos):
+        """Right-click on datasets: their weight (ESPEI's ``weight``: σ / weight in the fits and thermo score)."""
+        items = self._data_items()
+        rows = sorted({self.zpf_list.row(it) for it in self.zpf_list.selectedItems()})
+        at = self.zpf_list.row(self.zpf_list.itemAt(pos)) if self.zpf_list.itemAt(pos) is not None else -1
+        if at >= 0 and at not in rows:
+            rows = [at]
+        sel = [items[i][1] for i in rows if 0 <= i < len(items)]
+        if not sel:
+            return
+        m = QMenu(self)
+        cur = {d.weight for d in sel}
+        title = f"Weight ({len(sel)} datasets)" if len(sel) > 1 else f"Weight (now ×{sel[0].weight:g})"
+        wm = m.addMenu(title)
+        for w_ in (0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 10.0):
+            a = wm.addAction("×0 — leave out of scores and fits" if w_ == 0 else f"×{w_:g}")
+            a.setCheckable(True)
+            a.setChecked(cur == {w_})
+            a.triggered.connect(lambda _=False, w_=w_: self.set_data_weight(sel, w_))
+        wm.addAction("Other…").triggered.connect(lambda: self._ask_data_weight(sel))
+        if any(d.weight != getattr(d, "file_weight", 1.0) for d in sel):
+            wm.addSeparator()
+            wm.addAction("Back to the file's weight").triggered.connect(
+                lambda: self.set_data_weight(sel, None))
+        m.exec(self.zpf_list.mapToGlobal(pos))
+
+    def _ask_data_weight(self, sel):
+        w_, ok = QInputDialog.getDouble(self, "Dataset weight", "Weight (uncertainty = ESPEI's σ / weight):",
+                                        float(sel[0].weight), 0.0, 1e6, 3)
+        if ok:
+            self.set_data_weight(sel, w_)
+
+    def set_data_weight(self, datasets, weight: Optional[float]):
+        for d in datasets:
+            d.weight = float(getattr(d, "file_weight", 1.0) if weight is None else weight)
+        self._log("data: weight " + ("reset to the files' values" if weight is None else f"×{weight:g}") +
+                  " for " + ", ".join(d.label for d in datasets))
+        self._refresh_zpf_list()
+        self._zpf_changed()
+
+    @staticmethod
+    def _weight_tag(d) -> str:
+        w_, fw = d.weight, getattr(d, "file_weight", 1.0)
+        if w_ == fw and w_ == 1.0:
+            return ""
+        return f"  ×{w_:g}" + ("" if w_ == fw else f" (file ×{fw:g})")
+
     def _refresh_zpf_list(self):
         self.zpf_list.blockSignals(True)
         self.zpf_list.clear()
@@ -1795,7 +2003,7 @@ class MainWindow(QMainWindow):
         tscore = self.result.thermo if (self.result is not None and getattr(self.result, "thermo", None)) else None
         for d in self.zpf:
             n = len(d.tielines)
-            txt = f"{d.label}  [{'-'.join(sorted(d.elements))}, {n} tie-lines]"
+            txt = f"{d.label}  [{'-'.join(sorted(d.elements))}, {n} tie-lines]{self._weight_tag(d)}"
             if score is not None and d.path in score.per_dataset:
                 rms, k = score.per_dataset[d.path]
                 txt += f"  —  {rms:.0f} J/mol"
@@ -1803,10 +2011,11 @@ class MainWindow(QMainWindow):
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             it.setCheckState(Qt.CheckState.Checked if d.enabled else Qt.CheckState.Unchecked)
             it.setToolTip(f"{d.path}\nphases: {', '.join(d.phases)}\n{d.comment}\n"
-                          "J/mol: RMS driving force of its points against the current parameters (0 = perfect)")
+                          "J/mol: RMS driving force of its points against the current parameters (0 = perfect)\n"
+                          "Right-click: weight (σ / weight in the fits, as in ESPEI; ×0 leaves it out)")
             self.zpf_list.addItem(it)
         for d in self.thermo:
-            txt = f"[{d.output}] {d.label}  ({'-'.join(sorted(d.elements))}, {', '.join(d.phases)})"
+            txt = f"[{d.output}] {d.label}  ({'-'.join(sorted(d.elements))}, {', '.join(d.phases)}){self._weight_tag(d)}"
             if d.disabled:
                 txt += "  — disabled in the file"
             elif d.excluded is None:
@@ -1818,7 +2027,8 @@ class MainWindow(QMainWindow):
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             it.setCheckState(Qt.CheckState.Checked if d.enabled else Qt.CheckState.Unchecked)
             it.setToolTip(f"{d.path}\n{d.comment}\nσ: RMS of (model − data) / ESPEI's standard deviation "
-                          "(HM 500 J/mol, SM and CPM 0.2 J/mol/K, activities 500 J/mol in μ)")
+                          "(HM 500 J/mol, SM and CPM 0.2 J/mol/K, activities 500 J/mol in μ) / weight\n"
+                          "Right-click: weight (×0 leaves it out)")
             self.zpf_list.addItem(it)
         self.zpf_list.blockSignals(False)
         self._refresh_zpf_temps()
@@ -1831,6 +2041,7 @@ class MainWindow(QMainWindow):
     def _zpf_changed(self):
         """Cached maps carry the ZPF score of the data loaded when they were made: map again."""
         self.cache.clear()
+        self._plots_timer.start()
         self.replot()
         if self.result is not None and self.doc is not None:
             self.redraw()
@@ -1869,8 +2080,9 @@ class MainWindow(QMainWindow):
             "diagram": self.diagram_settings(),
             "views": [v.to_dict() for v in self.views],
             "images": [e.cal.to_dict() for e in self.images],
-            "zpf": [{"path": z.path, "enabled": z.enabled} for z in self.zpf],
-            "thermo": [{"path": z.path, "enabled": z.enabled} for z in self.thermo],
+            "zpf": [{"path": z.path, "enabled": z.enabled, "weight": z.weight} for z in self.zpf
+                    if os.path.exists(z.path)],
+            "thermo": [{"path": z.path, "enabled": z.enabled, "weight": z.weight} for z in self.thermo],
             "zpf_tolerance": self.zpf_tol.value(),
             "table": {"sort": self.params.sort_combo.currentIndex(), "nonvv": self.params.show_nonvv.isChecked(),
                       "lower": self.params.show_lower.isChecked()},
@@ -1932,18 +2144,20 @@ class MainWindow(QMainWindow):
         zp = [res(z["path"]) for z in d.get("zpf", [])]
         if zp:
             ds, msgs = load_paths([p for p in zp if os.path.exists(p)])
-            en = {res(z["path"]): z.get("enabled", True) for z in d.get("zpf", [])}
+            en = {res(z["path"]): z for z in d.get("zpf", [])}
             for x in ds:
-                x.enabled = en.get(x.path, True)
+                x.enabled = en.get(x.path, {}).get("enabled", True)
+                x.weight = float(en.get(x.path, {}).get("weight", x.weight))
             self.zpf = ds
         self.thermo = []
         tp = [res(z["path"]) for z in d.get("thermo", [])]
         if tp:
             from . import thermo as _thermo
             tds, _ = _thermo.load_paths([p for p in tp if os.path.exists(p)])
-            ten = {res(z["path"]): z.get("enabled", True) for z in d.get("thermo", [])}
+            ten = {res(z["path"]): z for z in d.get("thermo", [])}
             for x in tds:
-                x.enabled = ten.get(x.path, True)
+                x.enabled = ten.get(x.path, {}).get("enabled", True)
+                x.weight = float(ten.get(x.path, {}).get("weight", x.weight))
             self.thermo = tds
         self.zpf_tol.setValue(d.get("zpf_tolerance", 5))
         self._refresh_zpf_list()
@@ -1972,6 +2186,67 @@ class MainWindow(QMainWindow):
     def _log(self, msg: str):
         self.log.appendPlainText(time.strftime("%H:%M:%S  ") + msg)
         _file_log(msg)
+
+    # keys and gestures that are not menu items (the menus' own shortcuts are collected automatically)
+    EXTRA_KEYS = [
+        ("Parameter table", "↑ / ↓", "Choose a parameter"),
+        ("Parameter table", "Alt+↑ / Alt+↓", "Change the value by one step (a: 100 J/mol, b: 0.1 J/mol/K, …); "
+                                             "repeated steps are one undo step"),
+        ("Parameter table", "Alt+Shift+↑ / ↓", "Ten steps"),
+        ("Parameter table", "Ctrl+L", "Lock / unlock the selected rows"),
+        ("Parameter table", "Double-click or type", "Edit a value"),
+        ("Saved views", "Ctrl+1 … Ctrl+9", "Switch to view 1 … 9"),
+        ("Diagram", "Right-click", "Targets, nodes, forced tie triangles and reactions, data marks, equilibrium "
+                                   "here, G–x curve, thermochemistry, step plot, export"),
+        ("Diagram", "Drag a target handle", "Move the feature (live drag: parameters follow; one undo step)"),
+        ("Data list", "Right-click", "Dataset weight"),
+        ("Image calibration", "Wheel", "Zoom"),
+        ("Image calibration", "Right-drag, middle-drag or Shift+drag", "Pan"),
+        ("Image calibration", "Drag a marker", "Move a calibration point"),
+    ]
+
+    def shortcut_rows(self):
+        """(where, keys, what) for every menu item with a shortcut, then the other keys and gestures."""
+        rows = []
+
+        def walk(menu, path):
+            for a in menu.actions():
+                if a.menu() is not None:
+                    walk(a.menu(), path + [a.menu().title().replace("&", "")])
+                elif not a.isSeparator() and not a.shortcut().isEmpty():
+                    rows.append((" ▸ ".join(path), a.shortcut().toString(QKeySequence.SequenceFormat.NativeText),
+                                 a.text().replace("&", "").split("\t")[0]))
+        for a in self.menuBar().actions():
+            if a.menu() is not None:
+                walk(a.menu(), [a.menu().title().replace("&", "")])
+        extra = list(self.EXTRA_KEYS)
+        if sys.platform == "darwin":             # the menus show macOS symbols; Qt's Ctrl is ⌘ there
+            def mac(k):
+                return k.replace("Ctrl+", "⌘").replace("Alt+Shift+", "⌥⇧").replace("Alt+", "⌥").replace("Shift+", "⇧")
+            extra = [(w_, mac(k), d) for w_, k, d in extra]
+        return rows + extra
+
+    def show_shortcuts(self):
+        from PyQt6.QtWidgets import QTableWidget, QTableWidgetItem
+        rows = self.shortcut_rows()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Keyboard shortcuts")
+        t = QTableWidget(len(rows), 3)
+        t.setHorizontalHeaderLabels(["Where", "Keys", "Does"])
+        for i, row in enumerate(rows):
+            for j, c in enumerate(row):
+                t.setItem(i, j, QTableWidgetItem(c))
+        t.verticalHeader().setVisible(False)
+        t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.resizeColumnsToContents()
+        t.horizontalHeader().setStretchLastSection(True)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(t)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.resize(820, 560)
+        dlg.exec()
 
     def open_log_folder(self):
         from PyQt6.QtCore import QUrl

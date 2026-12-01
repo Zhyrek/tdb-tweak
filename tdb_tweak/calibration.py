@@ -122,6 +122,7 @@ class Calibration:
     points: List[CalPoint] = field(default_factory=list)
     alpha: float = 0.6
     visible: bool = True
+    section_T_K: Optional[float] = None     # ternary: the isothermal section the image shows (None: any section)
 
     # -- persistence ---------------------------------------------------------------------------------------
     def to_dict(self) -> dict:

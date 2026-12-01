@@ -148,3 +148,68 @@ class StepWindow(PlotWindow):
         self.figure.tight_layout()
         self.canvas.draw_idle()
         self.status.setText("Follows your parameter edits.")
+
+
+class ThermoWindow(PlotWindow):
+    """A thermochemical property (HM_MIX, HM_FORM, SM_MIX, …) of each phase across a binary at one temperature, with
+    the loaded data; follows parameter edits."""
+    kind = "thermo"
+
+    def __init__(self, req, T: float, outputs, datasets, colors: PhaseColors, t_unit: str, parent=None):
+        from PyQt6.QtWidgets import QComboBox, QHBoxLayout
+        A, B = req.elements[0], req.elements[1]
+        super().__init__(f"Thermochemistry {A.capitalize()}-{B.capitalize()} at {U.t_from_K(T, t_unit):.6g} {t_unit}",
+                         colors, parent)
+        self.req, self.T, self.t_unit, self.datasets = req, float(T), t_unit, datasets
+        self.output = QComboBox()
+        for o in outputs:
+            self.output.addItem(o)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Property:"))
+        row.addWidget(self.output)
+        row.addStretch(1)
+        self.layout().insertLayout(1, row)
+        self.output.currentIndexChanged.connect(lambda *_: self.refresh())
+        self.refresh = lambda: None                       # set by the main window (submits the computation)
+
+    def task(self):
+        ds = self.datasets() if callable(self.datasets) else self.datasets
+        return "thermo", {"T": self.T, "output": self.output.currentText(), "datasets": list(ds)}
+
+    def show_result(self, r: Dict):
+        from .thermo import UNIT
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        prop = r["output"].split("_")[0]
+        unit, f = UNIT.get(prop, ("", 1.0))
+        A, B = r["elements"]
+        for ph in sorted(r["curves"]):
+            x, y = r["curves"][ph]
+            if len(x) == 1:
+                ax.scatter(x * 100, y * f, s=40, color=self.colors(ph), edgecolor="black", lw=0.6, zorder=4, label=ph)
+            else:
+                ax.plot(x * 100, y * f, color=self.colors(ph), lw=1.6, label=ph)
+        markers = "osD^v<>pXh"
+        labels = sorted({p[0] for p in r["points"]})
+        for (lab, ph, x, val, Td, mv) in r["points"]:
+            m = markers[labels.index(lab) % len(markers)]
+            ax.plot([x * 100, x * 100], [val * f, mv * f], color=self.colors(ph), lw=0.8, alpha=0.7, zorder=3)
+            ax.scatter([x * 100], [val * f], marker=m, s=28, facecolor=self.colors(ph), edgecolor="black", lw=0.6,
+                       zorder=5)
+        for lab in labels:
+            Ts = sorted({p[4] for p in r["points"] if p[0] == lab})
+            tt = ", ".join(f"{U.t_from_K(t, self.t_unit):.6g}" for t in Ts[:3]) + ("…" if len(Ts) > 3 else "")
+            ax.scatter([], [], marker=markers[labels.index(lab) % len(markers)], s=28, facecolor="white",
+                       edgecolor="black", lw=0.6, label=f"{lab} ({tt} {self.t_unit})")
+        ax.axhline(0, color="#bbb", lw=0.6)
+        ax.set_xlim(0, 100)
+        ax.set_xlabel(f"{B.capitalize()} (at.%)")
+        ax.set_ylabel(f"{r['output']}  ({unit})")
+        ax.set_title(f"Curves: {U.t_from_K(r['T'], self.t_unit):.6g} {self.t_unit}, each phase in its most stable "
+                     f"state. Lines from the data: the model at that configuration and T", fontsize=8)
+        ax.legend(fontsize=7, frameon=False)
+        self.figure.tight_layout()
+        self.canvas.draw_idle()
+        n = len(r["points"])
+        self.status.setText(f"{n} data points. Follows your parameter edits." if n else
+                            "No data for this property in this system (Data tab). Follows your parameter edits.")

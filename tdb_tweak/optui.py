@@ -24,6 +24,7 @@ from .optpanel import OptPanel, base_phase, entry_label, fixed_phases, new_entry
 from .paramtable import apply_symbol_values, selected_rows, visible_rows
 from .points import constrain
 
+CORNER_KINDS = ("tietriangle", "invariant4")      # ternary targets whose handles are phase corners "PHASE|EL"
 PICK_PX = 25      # right-click distance to an invariant line / congruent point / tie triangle
 GRAB_PX = 10      # press distance to a handle / a target line
 COLOR = "#e0119d"
@@ -33,7 +34,27 @@ def _signature(e: Dict) -> tuple:
     return (e["kind"], tuple(sorted(e["names"])))
 
 
+def home_T(e: Dict) -> float:
+    """The temperature of the diagram a target belongs to (a ternary target's isothermal section)."""
+    rq = e.get("req")
+    if rq is not None and getattr(rq, "kind", None) == "ternary":
+        return float(rq.temperature)
+    return float(e.get("want_T", e["T"]))
+
+
+def is_ternary_target(e: Dict) -> bool:
+    return e["kind"] in CORNER_KINDS or (e["kind"] == "boundary" and e.get("direction") is not None)
+
+
+def on_section(e: Dict, T: float) -> bool:
+    return abs(home_T(e) - float(T)) < 0.01
+
+
 def _distance(a: Dict, b: Dict) -> float:
+    if list(a.get("elements", [])) != list(b.get("elements", [])):
+        return np.inf
+    if is_ternary_target(a) and abs(float(a["T"]) - float(b["T"])) > 0.01:
+        return np.inf                        # another isothermal section
     if a["kind"] == "boundary" and a.get("direction") is not None:
         n = a["names"][0]
         return sum(abs(a["cur_x"][k] - b["cur_x"].get(k, 9.0)) for k in a["cur_x"] if k.startswith(n + "|"))
@@ -107,6 +128,13 @@ class OptController:
                 out.append(dict(kind="tietriangle", names=list(n), T=T, spaces=spaces, elements=els, cur_x=cur))
         return out
 
+    def _items_T(self) -> Optional[float]:
+        """The section temperature of the ternary map the current points come from."""
+        w = self.win
+        view = w.current_view()
+        res = w._result_for_display(view) if view.kind == "ternary" else None
+        return None if res is None else float(res.request.temperature)
+
     def _boundary_curves(self):
         w = self.win
         view = w.current_view()
@@ -165,7 +193,8 @@ class OptController:
         view = self.win.current_view()
         for e in self.entries:
             if e["kind"] == "boundary" and e.get("direction") is not None:
-                if view.kind == "ternary" and list(e["elements"]) == list(view.elements):
+                if view.kind == "ternary" and list(e["elements"]) == list(view.elements) \
+                        and self._items_T() is not None and on_section(e, self._items_T()):
                     self._refresh_ternary_node(e)
                 continue
             if e["kind"] == "boundary":
@@ -174,10 +203,15 @@ class OptController:
                     if got is not None:
                         e["cur_x"], e["T"] = got, e["want_T"]
                 continue
-            cands = [it for it in self._items if _signature(it) == _signature(e)]
+            # only the same feature of the target's own diagram (for a tie triangle: its own isothermal section)
+            cands = [it for it in self._items if _signature(it) == _signature(e) and np.isfinite(_distance(e, it))]
+            if e.get("forced"):
+                cands = [it for it in cands if _distance(e, it) < 0.3]     # (it may not be on the map at all)
             if cands:
                 it = min(cands, key=lambda c: _distance(e, c))
-                e["T"], e["cur_x"], e["names"], e["spaces"] = it["T"], it["cur_x"], it["names"], it["spaces"]
+                if e["kind"] != "tietriangle":
+                    e["T"] = it["T"]
+                e["cur_x"], e["names"], e["spaces"] = it["cur_x"], it["names"], it["spaces"]
         self.panel.set_points(self._items, self.win.t_unit.currentText())
         self.panel.refresh_values()
 
@@ -189,7 +223,11 @@ class OptController:
 
     def add(self, item: Dict):
         item = dict(item)
-        item.setdefault("req", self.win.build_request())
+        if item.get("req") is None:
+            # the diagram the feature was picked from (the settings may have changed since that map)
+            w = self.win
+            res = w._result_for_display(w.current_view())
+            item["req"] = res.request if res is not None and res.request is not None else w.build_request()
         if self._index_of(item) is None:
             self.entries.append(new_entry(item))
         self._sync_panel()
@@ -244,7 +282,7 @@ class OptController:
     # ------------------------------------------------------------------------------------------ constraints
     def _constrain(self, e: Dict):
         """Keep wanted compositions inside what each phase can reach (1-D stoichiometric phases)."""
-        if e["kind"] != "tietriangle":
+        if e["kind"] not in CORNER_KINDS:
             return
         B, C = e["elements"][1], e["elements"][2]
         for n in e["names"]:
@@ -305,19 +343,19 @@ class OptController:
         if not self.visible:
             return
         for i, e in enumerate(self.entries):
-            if (e["kind"] == "tietriangle" or (e["kind"] == "boundary" and e.get("direction") is not None)) \
-                    != (view.kind == "ternary"):
+            if is_ternary_target(e) != (view.kind == "ternary"):
                 continue
             if list(e["elements"]) != list(view.elements):
                 continue
-            if e["kind"] == "tietriangle" and abs(e["T"] - view.temperature) > 1e-6:
-                continue
+            if view.kind == "ternary" and not on_section(e, view.temperature):
+                continue                                     # a target of another isothermal section
             X, Y, keys, movable = self._xy(e)
             a = {"entry": i, "keys": keys, "movable": movable}
+            ls = "-." if e.get("forced") else "--"
             if e["kind"] == "invariant":
-                a["line"], = ax.plot([X.min(), X.max()], [Y[0], Y[0]], ls="--", lw=2.2, color=COLOR, zorder=8)
-            elif e["kind"] == "tietriangle":
-                a["line"], = ax.plot(np.r_[X, X[:1]], np.r_[Y, Y[:1]], ls="--", lw=2.0, color=COLOR, zorder=8)
+                a["line"], = ax.plot([X.min(), X.max()], [Y[0], Y[0]], ls=ls, lw=2.2, color=COLOR, zorder=8)
+            elif e["kind"] in CORNER_KINDS:
+                a["line"], = ax.plot(*_outline(X, Y), ls=ls, lw=2.0, color=COLOR, zorder=8)
             face = ["white" if m else "#c8c8c8" for m in movable]
             size = 150 if e["kind"] == "congruent" else 90
             a["handles"] = ax.scatter(X, Y, s=size, facecolor="none" if e["kind"] == "congruent" else face,
@@ -345,8 +383,8 @@ class OptController:
             X, Y, _, _ = self._xy(e)
             if e["kind"] == "invariant":
                 a["line"].set_data([X.min(), X.max()], [Y[0], Y[0]])
-            elif e["kind"] == "tietriangle":
-                a["line"].set_data(np.r_[X, X[:1]], np.r_[Y, Y[:1]])
+            elif e["kind"] in CORNER_KINDS:
+                a["line"].set_data(*_outline(X, Y))
             a["handles"].set_offsets(np.c_[X, Y])
             if "dot" in a:
                 a["dot"].set_offsets(np.c_[X, Y])
@@ -365,7 +403,7 @@ class OptController:
         view = self._view()
         T = self._pred.get((i, "T"), e["T"])
         get = lambda k: self._pred.get((i, k), e["cur_x"].get(k))
-        if e["kind"] == "tietriangle":
+        if e["kind"] in CORNER_KINDS:
             B, C = e["elements"][1], e["elements"][2]
             X, Y = to_plot(view, np.array([get(f"{n}|{B}") for n in e["names"]]),
                            np.array([get(f"{n}|{C}") for n in e["names"]]))
@@ -461,7 +499,7 @@ class OptController:
         elif e["kind"] == "boundary":
             e["want_T"] = float(U.t_to_K(ev.ydata, view.t_unit))
             e["want_x"][e["names"][0]] = self._binary_x(ev.xdata)
-        elif e["kind"] == "tietriangle":
+        elif e["kind"] in CORNER_KINDS:
             b, c = self._ternary_x(ev.xdata, ev.ydata)
             B, C = e["elements"][1], e["elements"][2]
             e["want_x"][f"{what}|{B}"], e["want_x"][f"{what}|{C}"] = b, c
@@ -570,6 +608,11 @@ class OptController:
                 else:
                     menu.addAction(f"Remove target {idx + 1} ({entry_label(it)})").triggered.connect(
                         lambda: self.remove(idx))
+        if view.kind == "ternary" and self._probe_point(ev) is not None:
+            menu.addAction("Force a tie triangle here…").triggered.connect(lambda: self.force_triangle(ev))
+            menu.addAction("Force a four-phase reaction here…").triggered.connect(lambda: self.force_reaction(ev))
+        if view.kind == "binary" and self._probe_point(ev) is not None:
+            menu.addAction("Force a reaction here…").triggered.connect(lambda: self.force_reaction(ev))
         self._mark_menu(menu, ev, ax)
         probe = self._probe_point(ev)
         if probe is not None:
@@ -579,6 +622,8 @@ class OptController:
             if view.kind == "binary":
                 menu.addAction(f"G–x curve at {U.t_from_K(T, view.t_unit):.6g} {view.t_unit}").triggered.connect(
                     lambda: self.win.open_gx(T))
+                menu.addAction(f"Mixing enthalpy and data at {U.t_from_K(T, view.t_unit):.6g} {view.t_unit}"
+                               ).triggered.connect(lambda: self.win.open_thermo(T))
             menu.addAction("Step plot at this composition").triggered.connect(lambda: self.win.open_step(comp))
         menu.addSeparator()
         menu.addAction("Export figure…").triggered.connect(self.win.export_figure)
@@ -590,6 +635,164 @@ class OptController:
                 menu.addAction("Show optimization targets").triggered.connect(self._show)
             menu.addAction("Clear all targets").triggered.connect(self.clear)
         menu.exec(QCursor.pos())
+
+    def force_triangle(self, ev):
+        """A tie triangle of three chosen phases as a target, whether or not the map has it: the optimiser solves
+        their three-phase equilibrium from the corners and also makes it the stable state."""
+        w = self.win
+        view = self._view()
+        res = w._result_for_display(view)
+        probe = self._probe_point(ev)
+        if res is None or probe is None:
+            w.statusBar().showMessage("Map this section first.", 5000)
+            return
+        spaces = getattr(res, "phase_space", {}) or {}
+        phases = sorted(spaces)
+        if len(phases) < 3:
+            w.statusBar().showMessage("This section has fewer than three phases.", 5000)
+            return
+        p = np.array([probe[1][view.elements[1]], probe[1][view.elements[2]]])
+        guess = self._nearest_phases(view, view.temperature, p)[:3]
+        chosen = ask_three_phases(w, phases, guess, f"{U.t_from_K(view.temperature, view.t_unit):.6g} {view.t_unit}")
+        if chosen is None:
+            return
+        names = _set_names(chosen)
+        els = list(view.elements)
+        cur = {}
+        dirs = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])      # toward A, B, C: three distinct corners
+        for k, n in enumerate(names):
+            sp = spaces.get(base_phase(n))
+            q = None
+            if sp is not None and sp["rank"] == 0:
+                q = np.asarray(sp["origin"], dtype=float)[:2]
+            else:
+                # the nearest point of this phase's boundaries on the map (away from another composition set of
+                # it already placed), else a little way from the click
+                taken = [np.asarray(q_) for m, q_ in cur.items() if base_phase(m) == base_phase(n)]
+                best = None
+                for b in self._boundary_curves():
+                    for ph, X, Y in ((b.phase, b.x, b.y), (b.partner, b.partner_x, b.partner_y)):
+                        if Y is None or base_phase(ph) != base_phase(n):
+                            continue
+                        P = np.c_[X, Y]
+                        dd = np.hypot(P[:, 0] - p[0], P[:, 1] - p[1])
+                        for q_ in taken:
+                            dd = np.where(np.hypot(P[:, 0] - q_[0], P[:, 1] - q_[1]) < 0.1, np.inf, dd)
+                        if not np.any(np.isfinite(dd)):
+                            continue
+                        i = int(np.nanargmin(dd))
+                        if best is None or dd[i] < best[0]:
+                            best = (dd[i], P[i])
+                q = best[1] if best is not None and best[0] < 0.25 else p + 0.06 * (dirs[k] - p)
+                if sp is not None and sp["rank"] == 1:
+                    q = np.asarray(constrain(sp, list(q)), dtype=float)
+            for other in cur.values():
+                if np.hypot(q[0] - other[0], q[1] - other[1]) < 0.01:
+                    q = q + 0.04 * (dirs[k] - q)
+            cur[n] = (float(np.clip(q[0], 0, 1)), float(np.clip(q[1], 0, 1)))
+        cx = {}
+        for n, (b_, c_) in cur.items():
+            cx[f"{n}|{els[1]}"], cx[f"{n}|{els[2]}"] = b_, c_
+        item = dict(kind="tietriangle", names=list(names), T=float(res.request.temperature), spaces=spaces,
+                    elements=els, cur_x=cx, forced=True, req=res.request)
+        self._add_forced(item, "Forced tie triangle added: drag its corners to where it should be, then Run.")
+
+    def _nearest_phases(self, view, T: float, p) -> List[str]:
+        """Phases of the map's boundaries nearest a point (binary: (x, T); ternary: (xB, xC)), nearest first."""
+        near: Dict[str, float] = {}
+        for b in self._boundary_curves():
+            for ph, X, Y in ((b.phase, b.x, b.y), (b.partner, b.partner_x, b.partner_y)):
+                if view.kind == "binary":
+                    d = np.abs(np.asarray(X) - p[0]) + np.abs(np.asarray(b.y) - T) / 500.0
+                elif Y is None:
+                    continue
+                else:
+                    d = np.hypot(np.asarray(X) - p[0], np.asarray(Y) - p[1])
+                if len(d) and np.any(np.isfinite(d)):
+                    near[ph] = min(near.get(ph, 9.0), float(np.nanmin(d)))
+        # base names; two composition sets of one phase (B2, B2#2) give it twice
+        return [base_phase(n) for n in sorted(near, key=near.get)]
+
+    def force_reaction(self, ev):
+        """A reaction as a target, whether or not the map has it: binary eutectic / peritectic type or congruent;
+        ternary class I, II or III four-phase reaction.  Besides the wanted T and compositions the optimiser makes
+        it the stable state and makes it run the chosen way (the high-temperature side has the higher entropy)."""
+        w = self.win
+        view = self._view()
+        res = w._result_for_display(view)
+        probe = self._probe_point(ev)
+        if res is None or probe is None:
+            w.statusBar().showMessage("Map this diagram first.", 5000)
+            return
+        spaces = getattr(res, "phase_space", {}) or {}
+        phases = sorted(spaces)
+        els = list(view.elements)
+        T0, comp = probe
+        ternary = view.kind == "ternary"
+        p = np.array([comp[els[1]], comp[els[2]]]) if ternary else np.array([comp[els[1]]])
+        guess = self._nearest_phases(view, T0, p)
+        got = ask_reaction(w, ternary, phases, guess, f"{U.t_from_K(T0, view.t_unit):.6g} {view.t_unit}")
+        if got is None:
+            return
+        typ, chosen = got
+        names = _set_names(chosen)
+        high = [names[i] for i in REACTIONS[typ]["high"]]
+
+        def fixed_x(n):
+            sp = spaces.get(base_phase(n))
+            return None if sp is None or sp["rank"] != 0 else [float(v_) for v_ in sp["origin"]]
+
+        if not ternary:
+            x0 = float(p[0])
+            if typ == "congruent":
+                lines = [n for n in names if fixed_x(n) is not None]
+                if len(lines) == 2:
+                    w.statusBar().showMessage("Two line compounds cannot melt congruently into each other.", 6000)
+                    return
+                x = fixed_x(lines[0])[0] if lines else x0
+                item = dict(kind="congruent", names=names, T=T0, spaces=spaces, elements=els,
+                            cur_x={names[0]: x}, fixed_x=bool(lines), compound=lines[0] if lines else "")
+            else:
+                # X (the first chosen) in the middle, Y left of it, Z right
+                xs = {names[0]: x0, names[1]: x0 - 0.08, names[2]: x0 + 0.08}
+                for n in names:
+                    if fixed_x(n) is not None:
+                        xs[n] = fixed_x(n)[0]
+                item = dict(kind="invariant", names=names, T=T0, spaces=spaces, elements=els,
+                            cur_x={n: float(np.clip(v_, 0.001, 0.999)) for n, v_ in xs.items()})
+        else:
+            if typ == "U":                    # W–X and Y–Z are the quadrilateral's diagonals
+                off = {0: (-0.06, 0.0), 1: (0.06, 0.0), 2: (0.0, -0.06), 3: (0.0, 0.06)}
+                pos = {names[i]: p + np.array(o) for i, o in off.items()}
+            else:                             # W inside the triangle of the others
+                pos = {names[0]: p.copy()}
+                for n, vx in zip(names[1:], ([0.0, 0.0], [1.0, 0.0], [0.0, 1.0])):
+                    pos[n] = p + 0.1 * (np.array(vx) - p)
+            cur = {}
+            for n, q in pos.items():
+                sp = spaces.get(base_phase(n))
+                if sp is not None and sp["rank"] == 0:
+                    q = np.asarray(sp["origin"], dtype=float)[:2]
+                elif sp is not None and sp["rank"] == 1:
+                    q = np.asarray(constrain(sp, list(q)), dtype=float)
+                q = np.clip(q, 0.001, 0.998)
+                if q.sum() > 0.999:
+                    q = q * 0.999 / q.sum()
+                cur[f"{n}|{els[1]}"], cur[f"{n}|{els[2]}"] = float(q[0]), float(q[1])
+            item = dict(kind="invariant4", names=names, T=T0, spaces=spaces, elements=els, cur_x=cur)
+        item.update(forced=True, high=high, req=res.request)
+        self._add_forced(item, "Forced reaction added: drag the handles to where it should be (type its T in the "
+                               "Want column), then Run.")
+
+    def _add_forced(self, item: Dict, message: str):
+        self.entries.append(new_entry(item))
+        self._sync_panel()
+        if not self.panel._rows:
+            self.fill_variables(selection=False)
+        self.visible = True
+        self.win.tabs.setCurrentWidget(self.panel)
+        self.win.replot()
+        self.win.statusBar().showMessage(message, 8000)
 
     def _probe_point(self, ev):
         """(T in K, {element: mole fraction}) of a click, or None outside the diagram."""
@@ -677,8 +880,13 @@ class OptController:
         variables = [self._variable(r, lim) for r, lim in chosen]
         targets = self.panel.build_targets()
         settings = self.panel.settings()
-        settings.zpf_data = [d for d in w.zpf if d.enabled] if self.panel.fit_zpf.isChecked() else []
+        self._data_settings(settings)
         return req, variables, targets, settings
+
+    def _data_settings(self, settings):
+        w = self.win
+        settings.zpf_data = [d for d in w.zpf if d.enabled] if self.panel.fit_zpf.isChecked() else []
+        settings.thermo_data = [d for d in w.thermo if d.enabled] if self.panel.fit_thermo.isChecked() else []
 
     def _variable(self, r, lim):
         doc = self.win.doc
@@ -694,7 +902,7 @@ class OptController:
         return (values_stamp(w.doc.compute_text(), w.doc.parameter_values()),
                 tuple((e["kind"], tuple(e["names"]), round(e["T"], 3)) for e in self.entries),
                 tuple(r.symbol for r, _ in self.panel.chosen()), self.panel.hold_others.isChecked(),
-                self.panel.fit_zpf.isChecked(), self.panel.norm_weight())
+                self.panel.fit_zpf.isChecked(), self.panel.fit_thermo.isChecked(), self.panel.norm_weight())
 
     def _live_start(self):
         """At a press: make sure a linear model for the current parameters exists (or is being computed)."""
@@ -786,13 +994,17 @@ class OptController:
 
     def run(self):
         w = self.win
-        fit = self.panel.fit_zpf.isChecked()
+        fz, ft = self.panel.fit_zpf.isChecked(), self.panel.fit_thermo.isChecked()
+        fit = fz or ft
         if w.doc is None or (not self.entries and not fit):
             self.panel.status.setText("Add a target first (right-click an invariant, congruent point or tie triangle), "
-                                      "or tick “Fit the loaded ZPF data”.")
+                                      "or tick “Fit the loaded ZPF data” or “Fit the thermochemical data”.")
             return
-        if fit and not any(d.enabled for d in w.zpf):
-            self.panel.status.setText("Load ZPF data first (ZPF data tab).")
+        if fz and not any(d.enabled for d in w.zpf):
+            self.panel.status.setText("Load ZPF data first (Data tab).")
+            return
+        if ft and not any(d.enabled for d in w.thermo):
+            self.panel.status.setText("Load thermochemical data first (Data tab).")
             return
         req = next((e["req"] for e in self.entries if e.get("req") is not None), None) or w.build_request()
         if req is None:
@@ -811,7 +1023,7 @@ class OptController:
             return
         targets = self.panel.build_targets()
         empty = [target_label(t) for t in targets
-                 if t.T_target is None and not any(v is not None for v in t.x_target.values())]
+                 if t.T_target is None and not t.force and not any(v is not None for v in t.x_target.values())]
         if empty:
             self.panel.status.setText("Tick at least one value of: " + ", ".join(empty))
             return
@@ -822,7 +1034,7 @@ class OptController:
                 rebuild = True
         variables = [self._variable(r, lim) for r, lim in chosen]
         settings = self.panel.settings()
-        settings.zpf_data = [d for d in w.zpf if d.enabled] if fit else []
+        self._data_settings(settings)
         self.panel.clear_history()
         self.panel.set_running(True, "optimizing…" + (" (compiling the chosen coefficients first)" if rebuild else ""))
         w.runner.submit_opt(w.doc.compute_text(), list(w.doc.parameter_values()), w.doc.parameter_values(), req,
@@ -867,6 +1079,10 @@ class OptController:
         w = self.win
         n = apply_symbol_values(w.params, res.iterations[k].values,
                                 f"optimize {len(res.targets)} target(s): iteration {k}")
+        pts = res.iterations[k].points
+        for e, t, (_, x) in zip(self.entries, res.targets, pts):
+            if e.get("forced") and getattr(t, "force", False):
+                e["cur_x"].update({kk: vv for kk, vv in x.items() if kk in e["cur_x"]})
         self.panel.update_variable_values(w.doc.parameter_values())
         w._log(f"applied optimizer iteration {k} ({n} values changed)")
         w.redraw()
@@ -888,3 +1104,141 @@ def _distance_to_triangle(P: np.ndarray, q: np.ndarray) -> float:
         t = float(np.clip(np.dot(q - p0, seg) / max(np.dot(seg, seg), 1e-12), 0, 1))
         best = min(best, float(np.linalg.norm(q - (p0 + t * seg))))
     return best
+
+
+def ask_three_phases(parent, phases: List[str], guess: List[str], where: str) -> Optional[List[str]]:
+    """Three phases for a forced tie triangle, a phase repeated for its second composition set (None: cancelled)."""
+    from PyQt6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Force a tie triangle")
+    form = QFormLayout(dlg)
+    note = QLabel(f"A three-phase equilibrium to make exist at {where}. The optimiser solves it from the corners "
+                  "(even where the map has no such triangle) and makes it the stable state: no other phase may lie "
+                  "below its tie plane. Drag the corners to where the triangle should be. A phase chosen twice "
+                  "means two composition sets of it (e.g. across a miscibility gap: B2 and B2#2).")
+    note.setWordWrap(True)
+    form.addRow(note)
+    combos = []
+    for k in range(3):
+        c = QComboBox()
+        c.addItems(phases)
+        if k < len(guess) and guess[k] in phases:
+            c.setCurrentText(guess[k])
+        else:
+            c.setCurrentIndex(min(k, len(phases) - 1))
+        form.addRow(f"Phase {k + 1}", c)
+        combos.append(c)
+    bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+    form.addRow(bb)
+    bb.rejected.connect(dlg.reject)
+
+    bb.accepted.connect(dlg.accept)
+    if not dlg.exec():
+        return None
+    return [c.currentText() for c in combos]
+
+
+def _outline(X, Y):
+    """Line data joining every pair of corners (a triangle; four corners: a quadrilateral with its diagonals, or
+    a triangle with spokes to the corner inside, as four-phase reactions are drawn)."""
+    xs, ys = [], []
+    n = len(X)
+    pairs = [(i, (i + 1) % n) for i in range(n)] if n <= 3 else [(i, j) for i in range(n) for j in range(i + 1, n)]
+    for i, j in pairs:
+        xs += [X[i], X[j], np.nan]
+        ys += [Y[i], Y[j], np.nan]
+    return np.array(xs), np.array(ys)
+
+
+def _set_names(chosen: List[str]) -> List[str]:
+    """A phase chosen more than once is that many composition sets: PHASE, PHASE#2, ..."""
+    names, seen = [], {}
+    for n in chosen:
+        seen[n] = seen.get(n, 0) + 1
+        names.append(n if seen[n] == 1 else f"{n}#{seen[n]}")
+    return names
+
+
+# letters of the dialog's phase boxes; "high": which of them are stable above the reaction (consumed on cooling)
+REACTIONS = {
+    "eutectic": dict(binary=True, letters="XYZ", form="X → Y + Z", high=[0],
+                     text="eutectic type (eutectic, eutectoid, monotectic, metatectic): X, between Y and Z, "
+                          "is stable above and splits into Y + Z on cooling"),
+    "peritectic": dict(binary=True, letters="XYZ", form="Y + Z → X", high=[1, 2],
+                       text="peritectic type (peritectic, peritectoid, syntectic): Y + Z react on cooling to X, "
+                            "which lies between them"),
+    "congruent": dict(binary=True, letters="XY", form="X → Y", high=[0],
+                      text="congruent: X and Y at one composition; X stable above (e.g. congruent melting)"),
+    "E": dict(binary=False, letters="WXYZ", form="W → X + Y + Z", high=[0],
+              text="class I (ternary eutectic type): W, inside the triangle X Y Z, is stable above"),
+    "U": dict(binary=False, letters="WXYZ", form="W + X → Y + Z", high=[0, 1],
+              text="class II (transition / quasi-peritectic, U type): the four phases form a quadrilateral whose "
+                   "diagonals are W–X and Y–Z"),
+    "P": dict(binary=False, letters="WXYZ", form="X + Y + Z → W", high=[1, 2, 3],
+              text="class III (ternary peritectic type): X + Y + Z react on cooling to W, inside their triangle"),
+}
+
+
+def ask_reaction(parent, ternary: bool, phases: List[str], guess: List[str], where: str):
+    """(reaction key, chosen phases in letter order) or None."""
+    from PyQt6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Force a reaction")
+    form = QFormLayout(dlg)
+    head = QLabel(f"A reaction to make exist near {where}. The optimiser solves it from the handles (even where the "
+                  "map has no such reaction), makes it the stable state (every other phase at least 50 J/mol above "
+                  "its tie plane) and makes it run the chosen way (the side stable above has the higher entropy). "
+                  "A phase chosen twice means two composition sets of it.")
+    head.setWordWrap(True)
+    form.addRow(head)
+    typ = QComboBox()
+    keys = [k for k, r in REACTIONS.items() if r["binary"] != ternary]
+    for k in keys:
+        typ.addItem(REACTIONS[k]["form"], k)
+    form.addRow("Reaction", typ)
+    info = QLabel()
+    info.setWordWrap(True)
+    info.setStyleSheet("color:#555;")
+    form.addRow(info)
+    combos, labels = [], []
+    for i in range(4 if ternary else 3):
+        c = QComboBox()
+        c.addItems(phases)
+        if i < len(guess) and guess[i] in phases:
+            c.setCurrentText(guess[i])
+        else:
+            c.setCurrentIndex(min(i, len(phases) - 1))
+        lab = QLabel()
+        form.addRow(lab, c)
+        combos.append(c)
+        labels.append(lab)
+    preview = QLabel()
+    preview.setStyleSheet("font-weight:bold;")
+    form.addRow("On cooling", preview)
+
+    def update(*_):
+        r = REACTIONS[typ.currentData()]
+        info.setText(r["text"])
+        for i, (c, lab) in enumerate(zip(combos, labels)):
+            on = i < len(r["letters"])
+            c.setVisible(on)
+            lab.setVisible(on)
+            if on:
+                lab.setText(f"Phase {r['letters'][i]}")
+        form_text = r["form"]
+        for i, L in enumerate(r["letters"]):
+            form_text = form_text.replace(L, "{" + str(i) + "}")
+        preview.setText(form_text.format(*[c.currentText() for c in combos[:len(r["letters"])]]))
+
+    typ.currentIndexChanged.connect(update)
+    for c in combos:
+        c.currentIndexChanged.connect(update)
+    update()
+    bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+    bb.accepted.connect(dlg.accept)
+    bb.rejected.connect(dlg.reject)
+    form.addRow(bb)
+    if not dlg.exec():
+        return None
+    k = typ.currentData()
+    return k, [c.currentText() for c in combos[:len(REACTIONS[k]["letters"])]]

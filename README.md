@@ -17,7 +17,8 @@ system:
 The first run creates a private environment (`.venv`) next to the launcher and installs everything, which takes a
 few minutes and needs internet. Later runs start the program directly. `--update` pulls the latest version first
 (for a git clone) and `--reinstall` repeats the installation. On Windows the program runs without a console window.
-Errors are written to `tdb-tweak.log`; Help ▸ Open Log Folder opens its folder.
+Errors are written to `tdb-tweak.log`; Help ▸ Open Log Folder opens its folder. Help ▸ Keyboard Shortcuts (F1) lists
+every key and mouse gesture.
 
 By hand:
 
@@ -56,6 +57,10 @@ Run the tests with `.venv/bin/python -m pytest`.
     term.
   * **Elements…** picks the subsystem to edit, for example Fe-Ni-Cr of a Fe-Ni-Co-Cr database. Parameters with any
     other element are left out.
+  * **Reference column:** while comparing with another TDB (File ▸ Compare With TDB…), a fourth column shows that
+    file's value for each row, orange where it differs. Rows are matched by phase, parameter, constituents,
+    temperature range and coefficient, so different VV numbering doesn't matter. Right-click ▸ "Use the reference
+    value" copies it (one undo step).
   * **Lower-order parameters** are unaries and binaries in a ternary set. They are red, because changing one also
     changes every subsystem that contains it. A toggle hides them.
   * **Non-VV coefficients** shows the plain numbers in PARAMETER expressions so they can be edited too.
@@ -126,7 +131,20 @@ Run the tests with `.venv/bin/python -m pytest`.
     * Calibrations are saved next to the image as `*.tdbtweak.json` and in the project.
     * Checking an image switches the diagram to its type, elements and units. **Fit ranges to image** maps only the
       window the image shows, which is faster.
-  * **ZPF data.** Load ESPEI datasets as files or a folder. Points are coloured by phase, and tie-lines are dashed.
+    * **Ternary images belong to one isothermal section.** An image added while a section is shown is drawn on that
+      section only (its temperature is in the calibration dialog; empty means every section). Checking it switches to
+      its section, and images of other diagrams or sections are greyed in the list.
+    * **A/B comparison** (button on the plot toolbar, or Diagram ▸ Compare With Image, Ctrl+B): both → literature
+      image only → computed diagram only. It reuses the drawn figure and keeps a bitmap of each mode, so after the
+      first round a switch takes about a millisecond; nothing is mapped again. A new map, zoom or edit starts over.
+  * **Data tab.** ZPF and thermochemical datasets, loaded as files or a folder.
+    * **Weights:** right-click datasets ▸ Weight (×0, ×0.25 … ×10, other). As in ESPEI, a weight divides the
+      dataset's uncertainty (σ / weight). The file's own `weight` is the default, and the list shows changed weights,
+      e.g. "×0.5 (file ×1)". Weights act in the optimiser's data fits, in the thermochemical score (which is in σ),
+      in ESPEI MCMC polish (passed as changed copies of the data files), and in exported marked points. The ZPF
+      score stays a physical RMS driving force in J/mol, so weights other than 0 don't change it; ×0 leaves a
+      dataset out of every score and fit. Weights are saved in the project.
+  * **ZPF data.** Points are coloured by phase. Points are coloured by phase, and tie-lines are dashed.
     * For ternaries, only tie-lines within ±5 K of the section are shown; the tolerance is adjustable.
     * The list of temperatures found in the data maps that section on double-click. Clicking a data point shows its
       reference and enables "Map section at picked point's T".
@@ -150,7 +168,11 @@ Run the tests with `.venv/bin/python -m pytest`.
       next to the ZPF score, with each dataset's own value in the list. On the Cu-Mg tutorial data it equals ESPEI's
       own residuals (5.14σ over 76 points).
     * **Not yet supported:** equilibrium-property data (counted as skipped).
-* **Optimize (binary invariants and congruent points, ternary tie triangles).** Moves a three-phase invariant (eutectic, peritectic, …)
+    * **Plot:** right-click on a binary ▸ "Mixing enthalpy and data at T" opens a window with HM_MIX (or any other
+      `_MIX`/`_FORM` property in the data) of each phase across the system at that temperature, with the data points.
+      A thin line joins each point to the model at that point's own configuration and temperature: that difference
+      is what the score counts. It follows your edits.
+* **Optimize (binary invariants and congruent points, ternary tie triangles, forced reactions).** Moves a three-phase invariant (eutectic, peritectic, …)
   to a target temperature and/or target compositions of its three phases, or a congruent point (congruent melting
   or a congruent solid-state transformation) to a target temperature and composition, by adjusting the parameters
   you choose.
@@ -168,7 +190,38 @@ Run the tests with `.venv/bin/python -m pytest`.
   * **Ternary tie triangles:** on an isothermal section, right-click inside (or near) a three-phase triangle and
     choose "Optimize tie triangle…", then drag its corners. The target is the composition of each corner; T is the
     section's. At fixed T and P the three corners have no freedom left, so each one is solved directly (pycalphad's
-    solver with the overall composition inside the triangle).
+    solver with the overall composition inside the triangle). A target stays on its own section: on another
+    section it is not drawn, and it is never matched to a triangle of the same phases there.
+  * **Forced tie triangles:** right-click a section ▸ "Force a tie triangle here…" and choose three phases (the
+    phases of the nearest boundaries are suggested; a phase chosen twice is two composition sets, e.g. B2 + B2#2).
+    The triangle does not have to exist on the map: its three-phase equilibrium is solved from the corners as a
+    metastable state, and besides the corner targets it gets one more residual: how much more stable than its tie
+    plane the most stable other phase is (each phase sampled, the best samples relaxed at the triangle's chemical
+    potentials with pycalphad's DormantPhase; the triangle's own phases count away from their own corners). The
+    target is met when the corners are in place and no other phase lies below the plane. Drawn dash-dotted.
+    Example (Al-Cr-Ni, 1273 K): with BCC_A2 L0(Al,Cr) changed from −54900 to −40000 the B2 + B2#2 + liquid
+    triangle gives way to B2 + L12 + liquid; forcing it back with four parameters returns L0 to −54057 and the
+    triangle to the map in two iterations.
+  * **Forced reactions:** right-click ▸ "Force a reaction here…" (binary) or "Force a four-phase reaction here…"
+    (ternary section), choose the type and the phases; the dialog shows the reaction as it runs on cooling.
+    * Binary: **X → Y + Z** (eutectic type: eutectic, eutectoid, monotectic, metatectic), **Y + Z → X**
+      (peritectic type: peritectic, peritectoid, syntectic) or **X → Y** (congruent, X stable above).
+    * Ternary four-phase reactions: **class I** W → X + Y + Z (ternary eutectic type, W inside the triangle),
+      **class II** W + X → Y + Z (U type, a quadrilateral with diagonals W–X and Y–Z), **class III**
+      X + Y + Z → W. T is free (a four-phase reaction is invariant); its target is typed in the Want column. It is
+      drawn on the section it was added on, with every pair of corners joined.
+    * The reaction need not exist: it is solved from the handles (each phase started from its own equilibrium at
+      the handle's composition), and besides T and the compositions three things are required of it: it is the
+      stable state, with every other phase at least 50 J/mol above its tie plane (a phase's own curve away from its
+      corner only must not go below it); its phases are on the chosen sides of the mass balance (e.g. a eutectic's
+      liquid between the solids); and it runs the chosen way, i.e. the side stable above has the higher entropy.
+      The history notes say which of these is still missing.
+    * Example (Cu-Mg): forcing L → FCC + CuMg2 at 820 K, x(L) = 0.45, x(FCC) = 0.08 with five parameters: the
+      Laves phase starts 6290 J/mol more stable; after 3 iterations the eutectic is on the map at 819.9 K and Laves
+      only forms below 503 K.
+    * Example (Al-Cr-Ni): from rough handles, L → L12 + B2 + B2#2 (class I) is found at 1556.2 K; asked for as
+      class III it reports "runs the other way (ΔS −11 J/mol/K)", as class II "phases not on their sides"; a 1600 K
+      target is met in one iteration.
   * **Stoichiometry:** each phase's reachable compositions come from its sublattice model:
     * a single composition (line compound): its handle is grey and cannot move, and its composition is not a target;
       on a binary invariant, pressing it drags the temperature line instead;
@@ -236,7 +289,11 @@ Run the tests with `.venv/bin/python -m pytest`.
   * **Fit the loaded ZPF data** (tick box): the driving forces of the loaded ZPF datasets of the targets' systems are
     added as residuals, with σ = 1000 J/mol per point. This works together with dragged targets, holds, locks and
     the norm, or alone, as a pure data fit of the chosen parameters. The history shows the ZPF score of each
-    iteration.
+    iteration. Dataset weights apply.
+  * **Fit the thermochemical data** (tick box): the same for the loaded thermochemical data (residuals in ESPEI's
+    σ / weight). Use it together with the ZPF data so the diagram doesn't improve at the expense of the energies. On
+    Cu-Mg from the parameter-generation database, a ZPF-only fit took the ZPF score from 1379 to 432 J/mol but the
+    thermochemical score from 1.1σ to 9.5σ; fitting both reached 413 J/mol at 2.2σ.
   * **Reject steps that create artifacts** (on by default): every candidate step is checked with the artifact scan,
     and a step that creates a new one is shortened instead. Example, Cu-Mg from the parameter-generation database:
     * data-only fit without the guard: ZPF 1379 → 176 J/mol, but with high-temperature miscibility gaps in the
@@ -272,6 +329,10 @@ Run the tests with `.venv/bin/python -m pytest`.
   * **Last session:** every minute and on quitting, the session is saved and reopened at the next start (start with
     `--fresh` to skip that). Unsaved edits are kept by the periodic save, as crash recovery, but not when you quit
     with "Discard". They are restored only if the TDB file is unchanged.
+  * **Tidy Values When Saving** (File menu, off by default): before saving, values edited since opening are rounded
+    to 5 significant figures. A value keeps more digits where rounding would move its term by more than 0.5 J/mol at
+    1000 K. With data loaded, the rounded set is checked against the ZPF and thermochemical scores, and roundings
+    that change them noticeably are left out. The rounding is one undo step.
   * **Save as Next Version** (Ctrl+Alt+V) writes `name_v2.tdb`, then `_v3`, and so on. **Show Changes…** (Ctrl+D)
     is a line diff of your edits against the file as opened or last saved.
 
@@ -289,6 +350,11 @@ pycalphad's mapping does not pass parameter values to the `Workspace` it uses fo
 fails with "Parameter symbol mismatch"; on 0.11 it silently used the values stored in the database. `engine.py`
 patches this. `tests/test_engine.py` checks that an in-place edit gives exactly the map of a full reload, with both
 solvers.
+
+pycalphad also builds the disordered part of an order-disorder phase (BCC_A2 inside B2, FCC_A1 inside L12) without
+the parameter symbols, so inside the ordered phase those numbers kept their placeholder value, 0. `engine.SymbolModel`
+passes the symbols on. Before this fix, a VV symbol or edited coefficient of BCC_A2 or FCC_A1 counted as 0 in B2 or
+L12 (Al-Cr-Ni 1273 K with the BCC and liquid coefficients as parameters: 6 invariants mapped instead of 3).
 
 Measured on an M-series Mac, pycalphad 0.12.0:
 

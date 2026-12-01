@@ -27,6 +27,24 @@ class ParamModel(QAbstractTableModel):
         self.doc: Optional[TDBDocument] = None
         self.rows: List[Row] = []
         self.elements: List[str] = []
+        self.ref = None                       # tdbmodel.ReferenceValues while comparing with another TDB
+        self.ref_name = ""
+
+    def set_reference(self, ref, name: str = ""):
+        """Show a 4th column with the compared database's values (None: hide it)."""
+        self.beginResetModel()
+        self.ref, self.ref_name = ref, name
+        self.endResetModel()
+
+    def ref_value(self, r: Row):
+        return None if self.ref is None else self.ref.value(r)
+
+    def ref_differs(self, r: Row) -> bool:
+        rv = self.ref_value(r)
+        if rv is None:
+            return True
+        v_ = self.doc.value(r)
+        return abs(v_ - rv) > 1e-9 * max(1.0, abs(v_), abs(rv))
 
     def set_rows(self, doc: Optional[TDBDocument], rows: List[Row], elements: Sequence[str]):
         self.beginResetModel()
@@ -37,11 +55,14 @@ class ParamModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self.rows)
 
     def columnCount(self, parent=QModelIndex()):
-        return 3
+        return 4 if self.ref is not None else 3
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
-            return self.HEADERS[section]
+            return self.HEADERS[section] if section < 3 else "Reference"
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.ToolTipRole and section == 3:
+            return (f"Values of {self.ref_name} (File ▸ Compare With TDB…); orange where they differ. "
+                    "Right-click a row: use the reference value")
         return None
 
     def flags(self, index):
@@ -63,6 +84,21 @@ class ParamModel(QAbstractTableModel):
                 return r.meaning()
             if c == 2:
                 return fmt_number(self.doc.value(r))
+            if c == 3:
+                rv = self.ref_value(r)
+                return "—" if rv is None else fmt_number(rv)
+        if c == 3:
+            if role == Qt.ItemDataRole.ForegroundRole:
+                return QBrush(QColor(200, 100, 0) if self.ref_differs(r) else QColor(150, 150, 150))
+            if role == Qt.ItemDataRole.TextAlignmentRole:
+                return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if role == Qt.ItemDataRole.ToolTipRole:
+                rv = self.ref_value(r)
+                if rv is None:
+                    return f"{self.ref_name} does not have this parameter"
+                return (f"{self.ref_name}: {fmt_number(rv)}\nthis file − reference = "
+                        f"{fmt_number(self.doc.value(r) - rv)}")
+            return None
         if role == Qt.ItemDataRole.BackgroundRole and self.doc.is_lower_order(r, self.elements):
             return QBrush(LOWER_BG)
         if role == Qt.ItemDataRole.ForegroundRole:
@@ -112,7 +148,7 @@ class ParamModel(QAbstractTableModel):
 
     def refresh_values(self):
         if self.rows:
-            self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, 2))
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, self.columnCount() - 1))
 
 
 class _EditCommand(QUndoCommand):
@@ -358,7 +394,33 @@ class ParamPanel(QWidget):
                     lambda _=False, pr=prow: self.set_locked(pr, True))
                 m.addAction(f"Unlock every {ph} parameter").triggered.connect(
                     lambda _=False, pr=prow: self.set_locked(pr, False))
+            if self.model.ref is not None:
+                use = [(r, self.model.ref_value(r)) for r in rows
+                       if not self.doc.is_locked(r) and self.model.ref_value(r) is not None and self.model.ref_differs(r)]
+                if use:
+                    m.addSeparator()
+                    m.addAction(f"Use the reference value ({len(use)} row{'s' if len(use) > 1 else ''})").triggered.connect(
+                        lambda: self.use_values(use, "use reference values"))
         m.exec(self.table.viewport().mapToGlobal(pos))
+
+    def set_reference(self, ref, name: str = ""):
+        self.model.set_reference(ref, name)
+        if ref is not None:
+            h = self.table.horizontalHeader()
+            h.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(3, 130)
+
+    def use_values(self, pairs, label: str):
+        """Set several rows (one undo step); a VV used in several rows is set once."""
+        seen = set()
+        self.undo_stack.beginMacro(label)
+        for r, v in pairs:
+            key = r.symbol if r.kind == "VV" else r.rid
+            if key in seen or self.doc.value(r) == v:
+                continue
+            seen.add(key)
+            self.undo_stack.push(_EditCommand(self, r, self.doc.value(r), float(v)))
+        self.undo_stack.endMacro()
 
     def revert_all(self):
         if self.doc is None:

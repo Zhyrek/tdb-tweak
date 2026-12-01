@@ -38,6 +38,30 @@ except Exception:  # optional
 _patch_lock = threading.Lock()
 _patched = False
 
+_model_params = threading.local()
+
+
+from pycalphad import Model as _Model  # noqa: E402
+
+
+class SymbolModel(_Model):
+    """pycalphad's Model, but an order-disorder phase's disordered part gets the same parameter symbols.
+
+    pycalphad builds the disordered part (e.g. BCC_A2 inside B2, FCC_A1 inside L12) with
+    ``self.__class__(dbe, comps, name)``, without ``parameters``: every symbolic number of that phase then keeps
+    its placeholder value from the compute text (0) inside the ordered phase.  Here a Model built without
+    parameters while another one is being built takes that one's parameters."""
+
+    def __init__(self, dbe, comps, phase_name, parameters=None):
+        if parameters is None:
+            parameters = getattr(_model_params, "current", None)
+        prev = getattr(_model_params, "current", None)
+        _model_params.current = parameters
+        try:
+            super().__init__(dbe, comps, phase_name, parameters=parameters)
+        finally:
+            _model_params.current = prev
+
 
 def _install_patch():
     global _patched
@@ -186,7 +210,8 @@ class Engine:
             params = {k: float(values[k]) for k in self.param_names}
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                models = instantiate_models(self.dbf, list(comps), list(phases), parameters=params)
+                models = instantiate_models(self.dbf, list(comps), list(phases), model=SymbolModel,
+                                            parameters=params)
                 conds = {v.T: 1000.0, v.P: 101325.0, v.N: 1.0}
                 prf = PhaseRecordFactory(self.dbf, list(comps), get_state_variables(models, conds), models,
                                          parameters=params)

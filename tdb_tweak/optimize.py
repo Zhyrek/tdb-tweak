@@ -38,7 +38,7 @@ from pycalphad.mapping.primitives import Point
 from pycalphad.mapping import zpf_equilibrium as zeq
 
 from .engine import Cancelled, Engine, MapRequest
-from .points import find_congruent_candidates, solve_congruent_from_line
+from .points import find_congruent_candidates, is_line_compound, solve_congruent_from_line
 
 DEFAULT_FLOORS = {"const": 50000.0, "T": 50.0, "TLNT": 7.0, "T2": 0.05, "T3": 5e-5, "TINV": 5e7}
 OTHER_FLOOR = 1.0
@@ -61,13 +61,16 @@ class InvariantTarget:
     x_target: Dict[str, Optional[float]] = field(default_factory=dict)   # phase -> x(B) target (mole fraction)
     T_tol: float = 1.0                       # K
     x_tol: float = 0.001                     # mole fraction
-    kind: str = "invariant"                  # "invariant", "congruent", "boundary" (binary), "tietriangle" (ternary)
+    kind: str = "invariant"                  # "invariant", "congruent", "boundary" (binary), "tietriangle",
+    #                                          "invariant4" (ternary four-phase reaction, T free)
     x_guess: float = 0.5                     # congruent: composition of the point to optimise
     corners_guess: Dict[str, Tuple[float, ...]] = field(default_factory=dict)   # phase -> current composition
     req: Optional[MapRequest] = None         # the diagram this target belongs to (None: the run's request)
     hold: bool = False                       # added automatically to hold a feature in place
     point: Optional[Tuple[float, float]] = None       # ternary boundary node: (xB, xC) the boundary should pass
     direction: Optional[Tuple[float, float]] = None   # ... and the tie-line direction there (boundary → partner)
+    force: bool = False                      # forced feature: also make it the stable state (see _Forced)
+    high: Tuple[str, ...] = ()               # forced reaction: the phases stable above T (the rest form on cooling)
 
 
 @dataclass
@@ -88,6 +91,8 @@ class OptSettings:
     fit_zpf: bool = False                    # also minimise the driving forces of ZPF data
     zpf_sigma: float = 1000.0                # J/mol per data point (ESPEI's default ZPF uncertainty)
     zpf_data: list = field(default_factory=list)
+    fit_thermo: bool = False                 # also fit the thermochemical data (residuals in σ, thermo.residuals)
+    thermo_data: list = field(default_factory=list)
     hold_T_tol: float = 5.0                  # K
     hold_x_tol: float = 0.01                 # mole fraction
 
@@ -103,6 +108,7 @@ class OptIteration:
     note: str = ""
     norm: float = 0.0                        # sum((p - centre) / floor)^2 of the varied parameters
     zpf_rms: Optional[float] = None          # ZPF score (J/mol) when the data are fitted too
+    thermo_rms: Optional[float] = None       # thermochemical score (σ) when those data are fitted too
 
     @property
     def T(self) -> float:                    # first target (single-target use)
@@ -131,7 +137,15 @@ class OptResult:
 
 
 def target_label(t: InvariantTarget) -> str:
+    if t.high:
+        return reaction_text(t.phases, t.high)
     return (" = " if t.kind == "congruent" else " + ").join(t.phases)
+
+
+def reaction_text(phases: Sequence[str], high: Sequence[str]) -> str:
+    """'LIQUID → FCC_A1 + HCP_A3': the phases stable above the reaction → those formed on cooling."""
+    low = [p for p in phases if p not in high]
+    return " + ".join(high) + " → " + " + ".join(low)
 
 
 def limit_for(var: Variable, value: float, s: OptSettings) -> float:
@@ -221,17 +235,231 @@ class _CongruentPoint:
         self.guess = (out[1][self.names[0]], out[0])
 
 
+FORCE_KEY = "stability"     # a forced feature's largest driving force of another phase (J/mol), in its x dict
+FORCE_MARGIN = 50.0         # J/mol: residual max(0, DF + 2·margin) / margin, ≤ 1 once every other phase is at least
+#                             the margin above the tie plane (a feature only just stable is taken over a few K away)
+DIR_KEY = "direction"       # a forced reaction's entropy change high side − low side (J/mol/K per mole reacting)
+DIR_MARGIN = 0.5            # J/mol/K: residual max(0, margin − ΔS) / margin, ≤ 1 once the high side is stable above
+GEOM_KEY = "geometry"       # how far the phases are from the reaction's sides (mass balance, see _reaction)
+GEOM_TOL = 0.01
+
+
 def _residuals(T, x, tgt: InvariantTarget) -> np.ndarray:
     """x and tgt.x_target share keys: a phase name (binary) or "PHASE|EL" (a ternary corner's x(EL)).
 
-    A boundary node's T is where its composition is evaluated, not a residual."""
+    A boundary node's T is where its composition is evaluated, not a residual.  A forced tie triangle adds one
+    residual last: how much more stable the most stable other phase is than its tie plane."""
     r = []
     if tgt.T_target is not None and tgt.kind != "boundary":
         r.append((T - tgt.T_target) / tgt.T_tol)
     for k, xt in tgt.x_target.items():
         if xt is not None:
             r.append((x[k] - xt) / tgt.x_tol)
+    if tgt.force:
+        r.append(max(0.0, x[FORCE_KEY] + 2 * FORCE_MARGIN) / FORCE_MARGIN)
+    if tgt.force and tgt.high:
+        r.append(max(0.0, DIR_MARGIN - x[DIR_KEY]) / DIR_MARGIN)
+        r.append(x[GEOM_KEY] / GEOM_TOL)
     return np.array(r, dtype=float)
+
+
+def _entropy(cs, h: float = 0.5) -> float:
+    """Molar entropy (J/mol of atoms/K) of a composition set: −dG/dT at its state."""
+    pr = cs.phase_record
+    iT = [str(s_) for s_ in pr.state_variables].index("T")
+    dof = np.array(cs.dof, dtype=float)
+    out = np.zeros(2)
+    pts = np.array([dof, dof])
+    pts[0, iT] += h
+    pts[1, iT] -= h
+    pr.obj_2d(out, np.ascontiguousarray(pts))
+    return float(-(out[0] - out[1]) / (2 * h))
+
+
+def _reaction(names: Sequence[str], css, high: Sequence[str]) -> Tuple[float, float]:
+    """(ΔS, side mismatch) of the reaction among the phases at their compositions.
+
+    The amounts ν that balance the compositions (Σ ν_i X_i = 0) give the reaction; ν is scaled so the high side
+    (the phases meant to be stable above T) sums to one mole.  ΔS = Σ ν_i S_i > 0 makes the high side the stable one
+    above T (dΔG/dT = −ΔS).  The mismatch is the amount on the wrong side, e.g. a eutectic's liquid that is not
+    between the two solids."""
+    X = np.array([np.asarray(c.X, dtype=float) for c in css])            # phases × elements
+    _, sv, vt = np.linalg.svd(X.T)
+    nu = vt[-1]
+    s = np.array([1.0 if n in high else -1.0 for n in names])
+    if float(s @ nu) < 0:
+        nu = -nu
+    pos = float(np.sum(np.clip(nu, 0, None)))
+    if pos <= 1e-12:
+        return -1.0, 1.0
+    nu = nu / pos
+    S = np.array([_entropy(c) for c in css])
+    mismatch = float(np.sum(np.abs(nu[np.sign(nu) != s])))
+    return float(nu @ S), mismatch
+
+
+class _Stability:
+    """The largest driving force of the other phases against a tie plane (chemical potentials μ) at fixed T.
+
+    Each phase is sampled once (pdens points of its constitution).  For an evaluation the samples' energies are
+    recomputed for the current parameters; the few with the largest μ·x − G of each phase are then relaxed at those
+    chemical potentials (pycalphad's DormantPhase: the internal state and composition that maximise the driving
+    force), which also finds ordered / disordered states the samples only come close to.  > 0: that phase is more
+    stable than the triangle.  The triangle's own phases count too, away from their own corners (a second
+    composition set, e.g. across a miscibility gap or another ordering, can be the more stable one)."""
+
+    NEAR = 0.05                              # states of an own phase this close to its corner are that corner
+    TOP = 3                                  # samples per phase refined
+
+    def __init__(self, engine: Engine, comps, models, prf, T: float, pdens: int = 300):
+        from pycalphad import calculate
+        self.engine, self.comps, self.models, self.prf, self.T = engine, list(comps), models, prf, float(T)
+        self._calc = calculate
+        n_el = len([c for c in comps if c != "VA"])
+        self.sets = []
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for ph in models:
+                r = calculate(engine.dbf, self.comps, [ph], T=self.T, P=101325.0, N=1, pdens=pdens, model=models,
+                              phase_records=prf, output="GM", to_xarray=False)
+                X = np.asarray(r.X).reshape(-1, n_el)
+                Y = np.asarray(r.Y).reshape(X.shape[0], -1)
+                ok = np.all(np.isfinite(Y), axis=1)
+                self.sets.append((ph, X[ok], np.ascontiguousarray(Y[ok])))
+
+    def driving_force(self, mu, corners: Optional[Dict[str, List[np.ndarray]]] = None, css=None,
+                      conds=None, T: Optional[float] = None, own_allowance: float = 0.0) -> Tuple[float, str]:
+        """(largest driving force in J/mol, its phase); ``corners``: base phase -> the triangle's corner X of it;
+        ``css``/``conds``: the triangle's equilibrium (for the relaxation; without them: samples only).
+        ``own_allowance`` is taken off the triangle's own phases (away from its corner a phase's own curve is
+        naturally close to the plane: it only must not go below it)."""
+        from pycalphad.core.composition_set import CompositionSet
+        mu = np.asarray(mu, dtype=float).ravel()
+        corners = corners or {}
+        best, which = -np.inf, ""
+        T = self.T if T is None else float(T)
+        pt = None
+        if css is not None and conds is not None:
+            conds = dict(conds)
+            conds[v.T] = np.array(T)
+            pt = Point(conds, mu, [], list(css))
+
+        def far(ph, X):
+            return all(np.linalg.norm(np.asarray(X, dtype=float) - X0) > self.NEAR for X0 in corners.get(ph, ()))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for ph, X, Y in self.sets:
+                r = self._calc(self.engine.dbf, self.comps, [ph], T=T, P=101325.0, N=1, points=Y,
+                               model=self.models, phase_records=self.prf, output="GM", to_xarray=False)
+                G = np.asarray(r.GM).ravel()
+                df = X @ mu - G
+                for X0 in corners.get(ph, ()):
+                    df = np.where(np.linalg.norm(X - X0, axis=1) <= self.NEAR, -np.inf, df)
+                df = np.where(np.isfinite(df), df, -np.inf)
+                if not np.any(np.isfinite(df)):
+                    continue
+                off = own_allowance if ph in corners else 0.0
+                top = np.argsort(df)[::-1][:self.TOP]
+                if pt is None:
+                    if df[top[0]] - off > best:
+                        best, which = float(df[top[0]]) - off, ph
+                    continue
+                pr = self.prf[ph]
+                for k in top:
+                    if not np.isfinite(df[k]):
+                        continue
+                    got = float(df[k])
+                    try:
+                        from pycalphad.property_framework.metaproperties import DormantPhase
+                        cs = CompositionSet(pr)
+                        cs.update(np.array(Y[k, :pr.phase_dof], dtype=float), 1.0,
+                                  map_utils.get_statevars_array(conds, pr.state_variables))
+                        dp = DormantPhase(cs, None)
+                        rel = float(pt.get_property(dp.driving_force))
+                        if np.isfinite(rel) and far(ph, dp._compset.X):
+                            got = max(got, rel)
+                    except Exception:
+                        pass
+                    if got - off > best:
+                        best, which = got - off, ph
+        return best, which
+
+
+class _Forced:
+    """A feature that must also exist: its equilibrium (metastable or not) plus the driving forces of the other
+    phases against its tie plane (_Stability), in x[FORCE_KEY]; for a reaction (``high`` given) also its entropy
+    change and side mismatch (_reaction), in x[DIR_KEY] and x[GEOM_KEY]."""
+
+    def __init__(self, inner, stability: _Stability, high: Sequence[str] = ()):
+        self.inner, self.stab, self.high = inner, stability, tuple(high)
+        self.names = inner.names
+        self.last_phase = ""
+
+    def _wrap(self, out):
+        if out is None:
+            return None
+        T, x, css, conds, mu = out
+        if mu is None:
+            return None
+        corners: Dict[str, List[np.ndarray]] = {}
+        for n, c in zip(self.names, css):
+            corners.setdefault(n.split("#")[0], []).append(np.asarray(c.X, dtype=float))
+        df, self.last_phase = self.stab.driving_force(mu, corners, css, conds, T, own_allowance=FORCE_MARGIN)
+        x = dict(x)
+        x[FORCE_KEY] = df
+        if self.high:
+            x[DIR_KEY], x[GEOM_KEY] = _reaction(self.names, css, self.high)
+        return T, x, css, conds, mu
+
+    def solve(self, start=None):
+        return self._wrap(self.inner.solve(start))
+
+    def solve_robust(self):
+        if isinstance(self.inner, _Invariant4) and self.inner.k is None:
+            return self._best_start()
+        return self._wrap(self._settled(self.inner.solve_robust()))
+
+    def _best_start(self):
+        """A four-phase reaction can have several solutions (stable and metastable): solve with each phase held
+        at zero amount in turn and keep the best: the phases on their sides of the reaction, then the most stable
+        (smallest driving force of the other phases)."""
+        best = None
+        for k in range(4):
+            self.inner.k = k
+            out = self._settled(self.inner.solve(self.inner.css0))
+            if out is None:
+                continue
+            w = self._wrap(out)
+            if w is None:
+                continue
+            # the reaction's sides right first, then the most stable
+            rank = (w[1].get(GEOM_KEY, 0.0) > GEOM_TOL, max(w[1][FORCE_KEY], 0.0), w[1].get(GEOM_KEY, 0.0))
+            if best is None or rank < best[3]:
+                best = (w, k, out[2], rank)
+        if best is None:
+            self.inner.k = None
+            return None
+        self.inner.k = best[1]
+        return best[0]
+
+    def _settled(self, out):
+        # a metastable state solved from guessed corners can move again when solved from its own result:
+        # re-solve until the corners stay put, so the start and the steps see the same state
+        for _ in range(8):
+            if out is None:
+                break
+            nxt = self.inner.solve(out[2])
+            if nxt is None:
+                break
+            moved = max([abs(nxt[1][k] - out[1][k]) for k in out[1]] + [abs(nxt[0] - out[0]) / 100.0])
+            out = nxt
+            if moved < 1e-5:
+                break
+        return out
+
+    def accept(self, out):
+        self.inner.accept(out)
 
 
 class _TieTriangle:
@@ -282,12 +510,127 @@ class _TieTriangle:
         self.css = out[2]
 
 
+class _Invariant4:
+    """A ternary four-phase invariant reaction (E, U or P type) at fixed P: no degree of freedom left, so its T and
+    four compositions follow from the energies.  Solved like a binary invariant: one phase fixed at zero amount and
+    the overall composition inside the triangle of the other three, with T free."""
+
+    def __init__(self, node, elements: Sequence[str]):
+        self.names = list(node.stable_phases_with_multiplicity)
+        self.css0 = copy.deepcopy(node.stable_composition_sets)
+        self.css = copy.deepcopy(self.css0)
+        self.els = sorted(elements)
+        self.B, self.C = elements[1], elements[2]
+        self.iB, self.iC = self.els.index(self.B), self.els.index(self.C)
+        self.k = None
+
+    def _xy(self, css):
+        return np.array([[float(np.asarray(c.X)[self.iB]), float(np.asarray(c.X)[self.iC])] for c in css])
+
+    @staticmethod
+    def _area(P):
+        (a, b, c) = P
+        return abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2
+
+    def _setup(self, P):
+        """(fixed phase, overall composition).  The overall composition is put at the reaction point (where the
+        mass balance holds: Σ ν_i X_i over one side), a little toward the other three: not at their centroid, which
+        between two composition sets of one phase invites them to merge into one state."""
+        A = np.vstack([np.ones(4), P.T])
+        nu = np.linalg.svd(A)[2][-1]
+        pos, neg = nu > 1e-9, nu < -1e-9
+        if pos.sum() == 1 or neg.sum() == 1:                 # E / P type: the odd one out lies inside the others
+            k = int(np.flatnonzero(pos if pos.sum() == 1 else neg)[0])
+        else:                                                  # U type (or degenerate): any; the largest triangle
+            k = int(np.argmax([self._area(np.delete(P, j, axis=0)) for j in range(4)]))
+        side = pos if pos.any() else np.ones(4, bool)
+        w = np.abs(nu[side])
+        point = (w @ P[side]) / max(w.sum(), 1e-12)
+        cen = np.mean(np.delete(P, k, axis=0), axis=0)
+        return k, 0.8 * point + 0.2 * cen
+
+    def solve(self, start=None):
+        css = copy.deepcopy(start if start is not None else self.css)
+        P = self._xy(css)
+        k, cen = self._setup(P)
+        if self.k is None:
+            self.k = k
+        k = self.k                                             # (one choice for the whole run)
+        for i, c in enumerate(css):
+            c.fixed = i == k
+            map_utils.update_cs_phase_frac(c, 0.0 if c.fixed else 1.0 / 3.0)
+        conds = {v.P: np.array(101325.0), v.N: np.array(1.0),
+                 v.X(self.B): np.array([float(cen[0])]), v.X(self.C): np.array([float(cen[1])])}
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                res = Solver(remove_metastable=False).solve(css, conds)
+        except Exception:
+            return None
+        if not res.converged or any(float(c.NP) < -1e-6 for c in css):
+            return None
+        sv = [str(s_) for s_ in css[0].phase_record.state_variables]
+        T = float(css[0].dof[sv.index("T")])
+        x = {}
+        for n, c in zip(self.names, css):
+            X = np.asarray(c.X)
+            x[f"{n}|{self.B}"] = float(X[self.iB])
+            x[f"{n}|{self.C}"] = float(X[self.iC])
+        if not np.isfinite(T) or T <= 0 or not all(np.isfinite(list(x.values()))):
+            return None
+        P = self._xy(css)
+        for i in range(4):                       # two composition sets of one phase merged into one state
+            for j in range(i + 1, 4):
+                if self.names[i].split("#")[0] == self.names[j].split("#")[0] and np.hypot(*(P[i] - P[j])) < 0.01:
+                    return None
+        conds[v.T] = np.array(T)
+        return T, x, css, conds, np.array(res.chemical_potentials)
+
+    def solve_robust(self):
+        out = self.solve()
+        if out is None:
+            out = self.solve(self.css0)
+        return out
+
+    def accept(self, out):
+        self.css = out[2]
+
+
+def _phase_minimum(engine: Engine, comps, models, prf, phase: str, indep: Sequence[str], x: Sequence[float],
+                   T: float):
+    """The equilibrium state of one phase alone at composition x and T (pycalphad's global minimisation, so the
+    ordering is right); the composition set nearest x if it splits.  None if that fails."""
+    from pycalphad import Workspace
+    conds = {v.T: float(T), v.P: 101325.0, v.N: 1.0}
+    for el, val in zip(indep, x):
+        conds[v.X(el)] = float(val)
+    params = {str(s_): float(val) for s_, val in zip(prf.param_symbols, prf.param_values)}
+    els = sorted(c for c in comps if c != "VA")
+    idx = [els.index(e) for e in indep]
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            wks = Workspace(engine.dbf, list(comps), [phase], conds, models=models, phase_record_factory=prf,
+                            parameters=params)
+            css = list(wks.get_composition_sets())
+    except Exception:
+        return None
+    if not css:
+        return None
+    best = min(css, key=lambda c: float(np.linalg.norm(np.asarray(c.X)[idx] - np.asarray(x, dtype=float))))
+    if float(np.linalg.norm(np.asarray(best.X)[idx] - np.asarray(x, dtype=float))) > 0.05:
+        return None
+    return copy.deepcopy(best)
+
+
 def states_from_compositions(engine: Engine, comps, models, prf, names: Sequence[str], guess: Dict[str, Sequence[float]],
-                             indep: Sequence[str], T: float):
+                             indep: Sequence[str], T: float, global_min: bool = False):
     """Starting composition sets for phases at given compositions (when the map does not have the feature).
 
     Each phase is sampled at T; the lowest-energy sample near the wanted composition is the start (this keeps
-    e.g. an ordered and a disordered state of one phase apart)."""
+    e.g. an ordered and a disordered state of one phase apart).  ``global_min``: first try the phase's own
+    equilibrium at that composition (_phase_minimum), which gets ordered phases right where the samples are coarse
+    (a four-phase reaction solved from sampled states tends to drift or merge two composition sets)."""
     from types import SimpleNamespace
     from pycalphad import calculate
     from pycalphad.core.composition_set import CompositionSet
@@ -299,6 +642,13 @@ def states_from_compositions(engine: Engine, comps, models, prf, names: Sequence
         for n in names:
             base = n.split("#")[0]
             pr = prf.get(base)
+            if global_min:
+                cs = _phase_minimum(engine, comps, models, prf, base, indep, guess[n], T)
+                if cs is not None:
+                    map_utils.update_cs_phase_frac(cs, 1.0)
+                    cs.fixed = False
+                    out.append(cs)
+                    continue
             r = calculate(engine.dbf, list(comps), [base], T=T, P=101325.0, N=1, pdens=2000, model=models,
                           phase_records=prf, output="GM", to_xarray=False)
             X = np.asarray(r.X).reshape(-1, len(els))[:, idx]
@@ -512,17 +862,20 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
     tolerances)."""
     t0 = time.perf_counter()
     targets = [targets] if isinstance(targets, InvariantTarget) else list(targets)
-    fit = bool(settings.fit_zpf and settings.zpf_data)
+    fit_z = bool(settings.fit_zpf and settings.zpf_data)
+    fit_t = bool(settings.fit_thermo and settings.thermo_data)
+    fit = fit_z or fit_t                          # data residuals follow the target residuals
     if not variables:
         raise ValueError("choose at least one parameter to vary")
     if not targets and not fit:
-        raise ValueError("add at least one target (or fit the ZPF data)")
+        raise ValueError("add at least one target (or fit the loaded data)")
     for t in targets:
         if t.req is None:
             t.req = req
-        if t.T_target is None and not any(xv is not None for xv in t.x_target.values()):
+        if t.T_target is None and not t.force and not any(xv is not None for xv in t.x_target.values()):
             raise ValueError(f"{target_label(t)}: tick at least one target value (temperature or a composition)")
-        ok = {"tietriangle": ("ternary",), "boundary": ("binary", "ternary")}.get(t.kind, ("binary",))
+        ok = {"tietriangle": ("ternary",), "invariant4": ("ternary",),
+              "boundary": ("binary", "ternary")}.get(t.kind, ("binary",))
         if t.req.kind not in ok:
             raise ValueError(f"{target_label(t)}: this kind of target belongs to a {' or '.join(ok)} diagram")
     values = dict(values)
@@ -553,6 +906,15 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
             f.update_parameters(upd)
 
     def make_solver(t: InvariantTarget):
+        s_ = _make_solver(t)
+        if s_ is None or not t.force or t.kind == "tietriangle":
+            return s_
+        ctx = contexts[request_key(t.req)]
+        T0 = t.T_target if t.T_target is not None else t.T_guess
+        stab = _Stability(engine, ctx["comps"], ctx["models"], ctx["prf"], T0)
+        return _Forced(s_, stab, t.high)
+
+    def _make_solver(t: InvariantTarget):
         ctx = contexts[request_key(t.req)]
         rq, strategy, comps, models, prf = ctx["req"], ctx["strategy"], ctx["comps"], ctx["models"], ctx["prf"]
         A, B = rq.elements[0], rq.elements[1]
@@ -561,9 +923,30 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
             if node is None and t.corners_guess:
                 node = states_from_compositions(engine, comps, models, prf, t.phases, t.corners_guess,
                                                 rq.elements[1:], rq.temperature)
-            return None if node is None else _TieTriangle(node, rq.elements, rq.temperature)
+            if node is None:
+                return None
+            tri = _TieTriangle(node, rq.elements, rq.temperature)
+            if not t.force:
+                return tri
+            return _Forced(tri, _Stability(engine, comps, models, prf, rq.temperature))
+        if t.kind == "invariant4":
+            node = states_from_compositions(engine, comps, models, prf, t.phases, t.corners_guess,
+                                            rq.elements[1:], t.T_guess, global_min=True)
+            return _Invariant4(node, rq.elements)
         if t.kind == "congruent":
             cands = [c for c in find_congruent_candidates(strategy, B) if sorted(c[0]) == sorted(t.phases)]
+            if not cands and t.force:
+                # not on the map: two states of the phases at the wanted composition, solved from there
+                from .points import Congruent
+                node = states_from_compositions(engine, comps, models, prf, t.phases,
+                                                {n: (t.x_guess,) for n in t.phases}, [B], t.T_guess, global_min=True)
+                cs_a, cs_b = node.stable_composition_sets
+                line = [is_line_compound(models[n.split("#")[0]]) for n in t.phases]
+                if all(line):
+                    return None
+                c = Congruent(cs_a, cs_b, t.phases, A, B, line)
+                got = c.solve(t.x_guess, t.T_guess)
+                return None if got is None else _CongruentPoint(c, got[1], got[0], B)
             if not cands:
                 return None
             cand = min(cands, key=lambda c: abs(c[3] - t.T_guess) / 100 + abs(c[2] - t.x_guess))
@@ -581,8 +964,14 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
         node = find_invariant_node(strategy, t.phases, t.T_guess)
         if node is not None and abs(float(np.squeeze(node.global_conditions[v.T])) - t.T_guess) > 20:
             node = None
+        if node is not None and t.force and t.corners_guess and max(
+                abs(float(np.asarray(c.X)[sorted([A, B]).index(B)]) - t.corners_guess[n][0])
+                for n, c in zip(node.stable_phases_with_multiplicity, node.stable_composition_sets)
+                if n in t.corners_guess) > 0.05:
+            node = None                          # the map's invariant of these phases is elsewhere: use the corners
         if node is None and t.corners_guess:
-            node = states_from_compositions(engine, comps, models, prf, t.phases, t.corners_guess, [B], t.T_guess)
+            node = states_from_compositions(engine, comps, models, prf, t.phases, t.corners_guess, [B], t.T_guess,
+                                            global_min=t.force)
         return None if node is None else _Invariant(node, sorted([A, B]).index(B), B)
 
     solvers = []
@@ -611,18 +1000,36 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
                         solvers.append(s_)
     all_targets = targets + holds
 
-    # ZPF data of the systems involved (the targets' diagrams, else the run's)
+    # ZPF and thermochemical data of the systems involved (the targets' diagrams, else the run's)
     data_reqs = {}
     for rq in ([t.req for t in targets] or [req]):
         data_reqs.setdefault(tuple(rq.elements), rq)
     from .zpfscore import driving_forces
+    from .thermo import residuals as thermo_residuals
+    zweight = {d.path: max(float(getattr(d, "weight", 1.0)), 0.0) for d in settings.zpf_data}
+    thermo_ids = None                             # fixed order of the thermochemical points (from the start)
 
     def data_dfs(vals):
-        out = []
-        for rq in data_reqs.values():
-            out += [d for _, _, d, _ in driving_forces(engine, rq, vals, settings.zpf_data)]
+        """(normalised data residuals, raw ZPF driving forces in J/mol, thermochemical residuals in σ); a point
+        that cannot be evaluated is nan."""
+        nonlocal thermo_ids
+        zraw, zs, th = [], [], []
+        if fit_z:
+            for rq in data_reqs.values():
+                for p_, _, d, _ in driving_forces(engine, rq, vals, settings.zpf_data):
+                    if zweight.get(p_, 1.0) > 0:
+                        zraw.append(d)
+                    zs.append(d * zweight.get(p_, 1.0) / settings.zpf_sigma)
+        if fit_t:
+            got = {}
+            for rq in data_reqs.values():
+                for _, _, r_, pid in thermo_residuals(engine, rq, vals, settings.thermo_data)[0]:
+                    got[pid] = r_
+            if thermo_ids is None:
+                thermo_ids = list(got)
+            th = [got.get(pid, float("nan")) for pid in thermo_ids]
         set_values(vals)
-        return np.array(out, dtype=float)
+        return np.array(zs + th, dtype=float), np.array(zraw, dtype=float), np.array(th, dtype=float)
 
     ref_df = None                                # driving forces at the accepted point (fills unsolvable slots)
 
@@ -642,10 +1049,10 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
         outs, dfs = ev
         parts = [_residuals(o[0], o[1], t) for o, t in zip(outs, all_targets)]
         if fit:
-            d = dfs.copy()
+            d = dfs[0].copy()
             bad = ~np.isfinite(d)
             d[bad] = ref_df[bad] if ref_df is not None else 0.0
-            parts.append(d / settings.zpf_sigma)
+            parts.append(d)
         return np.concatenate(parts) if parts else np.zeros(0)
 
     def accept(ev):
@@ -654,17 +1061,38 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
         for s_, o in zip(solvers, outs):
             s_.accept(o)
         if fit:
-            ref_df = dfs.copy() if ref_df is None else np.where(np.isfinite(dfs), dfs, ref_df)
+            ref_df = dfs[0].copy() if ref_df is None else np.where(np.isfinite(dfs[0]), dfs[0], ref_df)
             ref_df[~np.isfinite(ref_df)] = 0.0
 
+    def _rms(a):
+        a = a[np.isfinite(a)]
+        return float(np.sqrt(np.mean(a ** 2))) if len(a) else None
+
     def zrms(ev):
-        if not fit:
-            return None
-        d = ev[1][np.isfinite(ev[1])]
-        return float(np.sqrt(np.mean(d ** 2))) if len(d) else None
+        return _rms(ev[1][1]) if fit_z else None
+
+    def trms(ev):
+        return _rms(ev[1][2]) if fit_t else None
 
     def pts(ev):
-        return [(float(o[0]), dict(o[1])) for o in ev[0][:len(targets)]]
+        extra = (FORCE_KEY, DIR_KEY, GEOM_KEY)
+        return [(float(o[0]), {k: v for k, v in o[1].items() if k not in extra}) for o in ev[0][:len(targets)]]
+
+    def forced_note(ev):
+        out = []
+        for t, o, s_ in zip(targets, ev[0], solvers):
+            if t.force:
+                df = o[1][FORCE_KEY]
+                bits = ["stable" if df <= -FORCE_MARGIN else
+                        f"{s_.last_phase} only {-df:.0f} J/mol less stable" if df <= 0 else
+                        f"{s_.last_phase} {df:.0f} J/mol more stable"]
+                if t.high:
+                    if o[1][GEOM_KEY] > GEOM_TOL:
+                        bits.append("phases not on their sides of the reaction yet")
+                    elif o[1][DIR_KEY] < 0:
+                        bits.append(f"runs the other way (ΔS {o[1][DIR_KEY]:.2f} J/mol/K)")
+                out.append(f"{target_label(t)}: " + ", ".join(bits))
+        return "; ".join(out)
 
     n_t = None                                    # number of target residuals (the rest are data)
 
@@ -677,7 +1105,7 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
         found_all = []
         for t, o in zip(all_targets, ev[0]):
             T, x, css, conds, mu = o
-            if mu is None:
+            if mu is None or t.force:                # a forced triangle's stability is one of its residuals
                 continue
             try:
                 info = contexts[request_key(t.req)]["strategy"].system_info
@@ -709,7 +1137,7 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
         raise ValueError("could not solve every target at the current values")
     accept(cur)
     r = residuals(cur)
-    n_t = len(r) - (len(cur[1]) if fit else 0)
+    n_t = len(r) - (len(cur[1][0]) if fit else 0)
     cont = bool(wn) or fit                        # keep going after the targets are met while the total improves
     start_meta = {lab for lab, _ in metastable(cur)} if settings.check_metastable else set()
 
@@ -728,9 +1156,10 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
 
     start_art = artifacts(values) if settings.reject_artifacts else set()
     start_note = "start" + ("; already metastable: " + ", ".join(sorted(start_meta)) if start_meta else "") + \
-        (f"; holding {len(holds)} other features" if holds else "")
+        (f"; holding {len(holds)} other features" if holds else "") + \
+        (f"; {forced_note(cur)}" if any(t.force for t in targets) else "")
     hist = [OptIteration(0, dict(zip(names, p)), pts(cur), target_max(r), float(r[:n_t] @ r[:n_t]), note=start_note,
-                         norm=float(np.sum(((p - centre) / floors) ** 2)), zpf_rms=zrms(cur))]
+                         norm=float(np.sum(((p - centre) / floors) ** 2)), zpf_rms=zrms(cur), thermo_rms=trms(cur))]
     if progress:
         progress(hist[-1])
     if settings.jacobian_only:
@@ -755,6 +1184,11 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
             for k, xt in t.x_target.items():
                 if xt is not None:
                     rows.append((ti, k, t.x_tol, float(xt)))
+            if t.force:
+                rows.append((ti, FORCE_KEY, FORCE_MARGIN, -2 * FORCE_MARGIN))
+            if t.force and t.high:
+                rows.append((ti, DIR_KEY, DIR_MARGIN, DIR_MARGIN))
+                rows.append((ti, GEOM_KEY, GEOM_TOL, 0.0))
         linear = dict(names=names, p0=p.copy(), lim=lim, J=J, r0=r.copy(), rows=rows, n_user=len(targets),
                       floors=floors, centre=centre, wn=wn, max_total=settings.max_total)
         return OptResult(hist, True, "linearised", time.perf_counter() - t0, targets, list(variables), holds,
@@ -858,12 +1292,15 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
             if settings.check_metastable and not settings.reject_metastable:
                 for lab, ph in metastable(out):
                     notes.append(f"{lab} metastable: {ph} is more stable")
+            if any(t.force for t in targets):
+                notes.append(forced_note(out))
             hist.append(OptIteration(it, dict(zip(names, p)), pts(out), target_max(r), float(r[:n_t] @ r[:n_t]),
                                      clipped, "; ".join(notes), norm=float(np.sum(((p - centre) / floors) ** 2)),
-                                     zpf_rms=zrms(out)))
+                                     zpf_rms=zrms(out), thermo_rms=trms(out)))
             if progress:
                 progress(hist[-1])
-            what = " and ".join(x for x, on in (("ZPF data", fit), ("norm", bool(wn))) if on)
+            what = " and ".join(x for x, on in (("ZPF data", fit_z), ("thermochemical data", fit_t),
+                                                ("norm", bool(wn))) if on)
             if target_max(r) <= 1.0:
                 converged = True
                 message = (f"targets within tolerance after {it} iteration{'s' if it > 1 else ''}" if n_t else

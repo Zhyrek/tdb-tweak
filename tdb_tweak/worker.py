@@ -84,6 +84,13 @@ class _Worker(QObject):
                 out = self.engine.gx_curves(request, values, args["T"])
             elif kind == "step":
                 out = self.engine.step(request, values, args["comp"], args["tmin"], args["tmax"])
+            elif kind == "thermo":
+                from .thermo import property_curves
+                out = property_curves(self.engine, request, values, args["T"], args["output"], args["datasets"])
+            elif kind == "tidy":
+                from .tidy import check
+                out = check(self.engine, args["requests"], values, args["changes"], args.get("zpf"),
+                            args.get("thermo"))
             else:
                 raise ValueError(kind)
             self.task_ready.emit(tid, out)

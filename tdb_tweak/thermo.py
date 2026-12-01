@@ -47,6 +47,7 @@ class ThermoDataset:
     excluded: Optional[Tuple[str, ...]] = None       # None: unresolved tags (skipped)
     disabled: bool = False
     enabled: bool = True
+    file_weight: float = 1.0                         # the weight given in the file (``weight`` may be overridden)
 
     @property
     def elements(self) -> frozenset:
@@ -116,7 +117,7 @@ def load_dataset(path: str, tag_map: Dict[str, Dict]) -> Optional[ThermoDataset]
                          np.asarray(d.get("values", []), dtype=float), str(d.get("reference", "")),
                          str(d.get("comment", "")), d.get("solver"), d.get("reference_state"),
                          float(d.get("weight", 1.0)), None if excluded is None else tuple(sorted(set(excluded))),
-                         bool(d.get("disabled", False)))
+                         bool(d.get("disabled", False)), True, float(d.get("weight", 1.0)))
 
 
 def load_paths(paths: Sequence[str]) -> Tuple[List[ThermoDataset], List[str]]:
@@ -174,7 +175,7 @@ class _Props:
 
     def get(self, comps, phase: str, output: str, excluded: Tuple[str, ...], values: Dict[str, float]):
         import symengine
-        from pycalphad import Model
+        from .engine import SymbolModel
         from pycalphad.codegen.phase_record_factory import PhaseRecordFactory
         from pycalphad.core.utils import unpack_species
         from pycalphad.model import ReferenceState
@@ -185,7 +186,9 @@ class _Props:
             params = {k: float(values[k]) for k in names}
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                mod = Model(dbf, list(comps), phase, parameters=params)
+                # a list keeps the parameters symbolic (a dict would substitute today's values into the model and
+                # freeze it: later edits would not show)
+                mod = SymbolModel(dbf, list(comps), phase, parameters=list(names))
                 if output.endswith("_FORM"):
                     refs = [ReferenceState(el, dbf.refstates[el]["phase"]) for el in sorted(set(comps) - {"VA"})]
                     mod.shift_reference_state(refs, dbf, contrib_mods={e: symengine.S.Zero for e in excluded})
@@ -209,12 +212,14 @@ class _Props:
 
 
 def residuals(engine, request, values: Dict[str, float], datasets: Sequence[ThermoDataset]):
-    """[(dataset path, label, normalised residual)] of the usable data of the request's system, and the number of
-    skipped values."""
+    """[(dataset path, label, normalised residual, point id)] of the usable data of the request's system, and the
+    number of skipped values.  Point id = (path, temperature index, point index): stable across parameter values,
+    so the residuals can be matched up between evaluations (the optimiser)."""
     from pycalphad import Workspace, calculate
     els = list(request.elements[:2] if request.kind == "binary" else request.elements[:3])
     sysels = frozenset(els)
-    data = [d for d in datasets if d.enabled and not d.disabled and d.elements <= sysels and d.elements]
+    data = [d for d in datasets if d.enabled and not d.disabled and d.weight > 0 and d.elements <= sysels
+            and d.elements]
     out, skipped = [], 0
     if not data:
         return out, skipped
@@ -255,7 +260,8 @@ def residuals(engine, request, values: Dict[str, float], datasets: Sequence[Ther
                     model_vals = np.asarray(getattr(r, outp)).ravel()
                     for k, i in enumerate(good):
                         res = (model_vals[k] - vals[it, i]) / sig
-                        out.append((ds.path, f"{ds.label}: {ds.output} {phase} at {T:g} K", float(res)))
+                        out.append((ds.path, f"{ds.label}: {ds.output} {phase} at {T:g} K", float(res),
+                                    (ds.path, it, i)))
             elif ds.kind == "activity":
                 el = ds.output.split("_", 1)[1]
                 rs = ds.reference_state or {}
@@ -300,7 +306,8 @@ def residuals(engine, request, values: Dict[str, float], datasets: Sequence[Ther
                                                             phase_record_factory=prf, parameters=params).eq.MU
                                                   ).ravel()[iel])
                             res = ((mu - mu_ref) - R * T * np.log(a)) / sig
-                            out.append((ds.path, f"{ds.label}: {ds.output} at {T:g} K", float(res)))
+                            out.append((ds.path, f"{ds.label}: {ds.output} at {T:g} K", float(res),
+                                        (ds.path, it, i)))
             else:
                 skipped += ds.values.size
         except Exception:
@@ -315,8 +322,107 @@ def thermo_score(engine, request, values: Dict[str, float], datasets: Sequence[T
     if not res:
         return ThermoScore(0.0, 0, {}, [], skipped)
     per: Dict[str, list] = {}
-    for p, _, r in res:
+    for p, _, r, _ in res:
         per.setdefault(p, []).append(r)
     per_ds = {p: (float(np.sqrt(np.mean(np.square(v_)))), len(v_)) for p, v_ in per.items()}
-    worst = sorted(((abs(r), w) for _, w, r in res), key=lambda t: -t[0])[:8]
-    return ThermoScore(float(np.sqrt(np.mean(np.square([r for _, _, r in res])))), len(res), per_ds, worst, skipped)
+    worst = sorted(((abs(r), w) for _, w, r, _ in res), key=lambda t: -t[0])[:8]
+    return ThermoScore(float(np.sqrt(np.mean(np.square([r for _, _, r, _ in res])))), len(res), per_ds, worst, skipped)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# property curves for the plot window (binary systems)
+# ---------------------------------------------------------------------------------------------------------
+UNIT = {"HM": ("kJ/mol", 1e-3), "SM": ("J/mol/K", 1.0), "CPM": ("J/mol/K", 1.0)}
+
+
+def plottable_outputs(datasets: Sequence[ThermoDataset], elements: Sequence[str]) -> List[str]:
+    """Fixed-configuration outputs (HM_MIX, HM_FORM, …) of the enabled data of a binary system."""
+    els = frozenset(e.upper() for e in elements)
+    outs = sorted({d.output for d in datasets if d.enabled and not d.disabled and d.kind == "fixed"
+                   and d.elements <= els and d.output.split("_")[-1] in ("MIX", "FORM")})
+    return outs
+
+
+def property_curves(engine, request, values: Dict[str, float], T: float, output: str,
+                    datasets: Sequence[ThermoDataset]) -> Dict:
+    """Model curves of ``output`` (e.g. HM_MIX) across a binary system at temperature T, with the data.
+
+    Each phase's curve follows its most stable internal state at each composition (lowest G of the phase alone);
+    a data point is compared with the model at the data's own configuration and temperature (as in the score).
+    Model contributions are excluded as in the data (the first dataset of each phase), like the score."""
+    from pycalphad import calculate
+    A, B = request.elements[0], request.elements[1]
+    els = sorted([A, B])
+    comps = tuple(sorted(set(els) | {"VA"}))
+    iB = els.index(B)
+    data = [d for d in datasets if d.enabled and not d.disabled and d.weight > 0 and d.kind == "fixed"
+            and d.output == output and d.elements <= frozenset(els) and d.excluded is not None]
+    phases = sorted({d.phases[0] for d in data if d.phases and d.phases[0] in engine.dbf.phases})
+    all_phases = tuple(engine.phases_for(els))
+    if not phases:
+        phases = list(all_phases)
+    excl = {}
+    for d in data:
+        excl.setdefault(d.phases[0], d.excluded)
+    models, prf_full = engine._models(comps, all_phases, values)
+    prf_full.update_parameters({k: float(values[k]) for k in engine.param_names})
+    props = _Props(engine)
+    curves, points = {}, []
+    from .points import is_line_compound
+    for ph in phases:
+        try:
+            mod, prf, outp, cons = props.get(comps, ph, output, tuple(excl.get(ph, ())), values)
+        except Exception:
+            continue
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            g = calculate(engine.dbf, list(comps), [ph], T=float(T), P=101325.0, N=1, pdens=600 if not
+                          is_line_compound(models[ph]) else 50, model=models, phase_records=prf_full,
+                          output="GM", to_xarray=False)
+        X = np.asarray(g.X).reshape(-1, len(els))[:, iB]
+        Y = np.asarray(g.Y).reshape(len(X), -1)
+        G = np.asarray(g.GM).ravel()
+        ok = np.isfinite(G) & np.isfinite(X)
+        X, Y, G = X[ok], Y[ok], G[ok]
+        if not len(X):
+            continue
+        bins = np.round(X * 400).astype(int)
+        pick = {}
+        for k, b in enumerate(bins):
+            if b not in pick or G[k] < G[pick[b]]:
+                pick[b] = k
+        idx = np.array([pick[b] for b in sorted(pick)])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = calculate(engine.dbf, list(comps), [ph], output=outp, T=float(T), P=101325.0, N=1,
+                          points=Y[idx], model={ph: mod}, phase_records=prf, to_xarray=False)
+        curves[ph] = (X[idx], np.asarray(getattr(r, outp)).ravel())
+    for d in data:
+        ph = d.phases[0]
+        if ph not in phases:
+            continue
+        try:
+            mod, prf, outp, cons = props.get(comps, ph, output, d.excluded, values)
+        except Exception:
+            continue
+        cfgs = d.solver.get("sublattice_configurations", [])
+        occs = d.solver.get("sublattice_occupancies") or [None] * len(cfgs)
+        pts = [_points(cons, c, o) for c, o in zip(cfgs, occs)]
+        Ts = np.atleast_1d(np.asarray(d.conditions.get("T", 298.15), dtype=float))
+        vals = d.values.reshape(-1, len(Ts), len(cfgs))[0]
+        good = [i for i, p in enumerate(pts) if p is not None]
+        if not good:
+            continue
+        for it, Td in enumerate(Ts):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                r = calculate(engine.dbf, list(comps), [ph], output=outp, T=float(Td), P=101325.0, N=1,
+                              points=np.array([pts[i] for i in good]), model={ph: mod}, phase_records=prf,
+                              to_xarray=False)
+            xs = np.asarray(r.X).reshape(len(good), -1)[:, iB]
+            mv = np.asarray(getattr(r, outp)).ravel()
+            for k, i in enumerate(good):
+                if np.isfinite(vals[it, i]):
+                    points.append((d.label, ph, float(xs[k]), float(vals[it, i]), float(Td), float(mv[k])))
+    return {"T": float(T), "output": output, "elements": (A, B), "curves": curves, "points": points,
+            "phases": phases}

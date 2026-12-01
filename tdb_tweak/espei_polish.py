@@ -76,8 +76,10 @@ class EspeiDialog(QDialog):
     """Settings, live log and result of an ESPEI MCMC polish run."""
     resultReady = pyqtSignal(dict)            # VV name -> value of the best parameters
 
-    def __init__(self, tdb_text: str, symbols: List[str], default_datasets: str = "", parent=None):
+    def __init__(self, tdb_text: str, symbols: List[str], default_datasets: str = "", parent=None,
+                 overrides: Optional[Dict[str, Dict]] = None):
         super().__init__(parent)
+        self.overrides = dict(overrides or {})      # dataset path -> {"weight", "enabled"} set in tdb-tweak
         self.setWindowTitle("ESPEI MCMC polish")
         self.resize(820, 640)
         self.tdb_text, self.symbols = tdb_text, list(symbols)
@@ -106,7 +108,9 @@ class EspeiDialog(QDialog):
         self.extra.setMaximumHeight(70)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.status = QLabel(f"{len(self.symbols)} unlocked VV parameters will be fitted (locked ones are kept).")
+        self.status = QLabel(f"{len(self.symbols)} unlocked VV parameters will be fitted (locked ones are kept)." +
+                             (f" {len(self.overrides)} datasets with weights or ticks changed in tdb-tweak are "
+                              f"passed to ESPEI as changed copies." if self.overrides else ""))
         self.status.setWordWrap(True)
 
         def browse(edit, title, flt="", folder=False):
@@ -173,6 +177,24 @@ class EspeiDialog(QDialog):
         st.setValue("espei/std", self.std.value())
         st.setValue("espei/extra", self.extra.toPlainText())
 
+    def datasets_folder(self) -> Optional[str]:
+        """The datasets folder of the run: the one given, else the template's ``system.datasets``."""
+        d = self.datasets.text().strip()
+        if d:
+            return d
+        t = self.template.text().strip()
+        if not t:
+            return None
+        try:
+            import yaml
+            sysd = (yaml.safe_load(open(t)) or {}).get("system", {})
+        except Exception:
+            return None
+        ds = sysd.get("datasets")
+        if not ds:
+            return None
+        return ds if os.path.isabs(ds) else os.path.join(os.path.dirname(os.path.abspath(t)), ds)
+
     def config(self, workdir: str) -> Dict:
         mcmc = {"input_db": os.path.join(workdir, "start.tdb"), "iterations": self.iterations.value(),
                 "chains_per_parameter": self.chains.value(), "chain_std_deviation": self.std.value(),
@@ -195,12 +217,21 @@ class EspeiDialog(QDialog):
         self.workdir = tempfile.mkdtemp(prefix="tdbtweak-espei-")
         with open(os.path.join(self.workdir, "start.tdb"), "w", encoding="utf-8") as f:
             f.write(self.tdb_text)
+        cfg = self.config(self.workdir)
+        src = self.datasets_folder()
+        note = ""
+        if self.overrides and src and os.path.isdir(src):
+            from .espei_export import weighted_copy
+            dst = os.path.join(self.workdir, "datasets")
+            n = weighted_copy(src, dst, self.overrides)
+            cfg["datasets"] = dst
+            note = f"datasets copied to {dst} with {n} weights/ticks from tdb-tweak applied\n"
         with open(os.path.join(self.workdir, "settings.json"), "w") as f:
-            json.dump(self.config(self.workdir), f, indent=1)
+            json.dump(cfg, f, indent=1)
         with open(os.path.join(self.workdir, "runner.py"), "w") as f:
             f.write(RUNNER)
         self.log.clear()
-        self.log.appendPlainText(f"working folder: {self.workdir}\n{py} runner.py settings.json\n")
+        self.log.appendPlainText(f"working folder: {self.workdir}\n{note}{py} runner.py settings.json\n")
         self.proc = QProcess(self)
         self.proc.setWorkingDirectory(self.workdir)
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)

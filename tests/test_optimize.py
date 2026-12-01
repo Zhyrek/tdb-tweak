@@ -165,11 +165,16 @@ def test_tie_triangle_corner_moves_others_held():
     assert res.converged, res.message
     vals = d.parameter_values()
     vals.update(res.iterations[-1].values)
-    n2, xb2, xc2 = next((n, xs, ys) for n, xs, ys in e.run(req, vals).invariants if sorted(n) == sorted(names))
-    got = {n: (b, c) for n, b, c in zip(n2, xb2, xc2)}
+    base = lambda n: n.split("#")[0]
+    n2, xb2, xc2 = next((n, xs, ys) for n, xs, ys in e.run(req, vals).invariants
+                        if sorted(map(base, n)) == sorted(map(base, names)))
+    got = list(zip(n2, xb2, xc2))
     for n in names:
-        assert got[n][0] == pytest.approx(want[f"{n}|CR"], abs=0.0015)
-        assert got[n][1] == pytest.approx(want[f"{n}|NI"], abs=0.0015)
+        # two composition sets of one phase (B2, B2#2) may be numbered either way round on a new map
+        w = (want[f"{n}|CR"], want[f"{n}|NI"])
+        b, c = min(((b, c) for m, b, c in got if base(m) == base(n)), key=lambda p: abs(p[0] - w[0]) + abs(p[1] - w[1]))
+        assert b == pytest.approx(w[0], abs=0.0015)
+        assert c == pytest.approx(w[1], abs=0.0015)
 
 
 def test_invariant_from_compositions_when_the_map_lacks_it(setup):

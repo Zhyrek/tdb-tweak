@@ -32,6 +32,8 @@ class ZPFDataset:
     comment: str
     tielines: List[ZPFTieline] = field(default_factory=list)
     enabled: bool = True
+    weight: float = 1.0                  # ESPEI's dataset ``weight`` (scales its uncertainty: σ / weight)
+    file_weight: float = 1.0             # the weight given in the file
 
     @property
     def elements(self) -> frozenset:
@@ -52,6 +54,7 @@ def load_dataset(path: str) -> Optional[ZPFDataset]:
     Ts = np.broadcast_to(np.atleast_1d(np.asarray(T, dtype=float)), (len(values),)) if len(values) else []
     ds = ZPFDataset(path, [c.upper() for c in d.get("components", [])], [p.upper() for p in d.get("phases", [])],
                     str(d.get("reference", "")), str(d.get("comment", "")))
+    ds.weight = ds.file_weight = float(d.get("weight", 1.0))
     for Ti, tl in zip(Ts, values):
         verts = []
         for entry in tl:

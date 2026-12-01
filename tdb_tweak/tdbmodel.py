@@ -766,3 +766,50 @@ class TDBDocument:
 
     def masses(self) -> Dict[str, float]:
         return dict(self.elements)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# comparing with another database
+# ---------------------------------------------------------------------------------------------------------
+def term_key(row: Row) -> tuple:
+    """Identity of a row's term across databases: (parameter, temperature range, coefficient type)."""
+    if row.pname is None:
+        return ("FUNCTION", row.owner_name.upper(), row.range_index, row.basis)
+    pn = row.pname
+    return (pn.phase.upper(), pn.term_label(), pn.constituent_text.upper().replace(" ", ""), row.range_index,
+            row.basis)
+
+
+def effective(doc: "TDBDocument", row: Row) -> float:
+    """The row's contribution to its coefficient (multiplier × VV value, or the number itself)."""
+    return doc.value(row) * (row.multiplier if row.kind == "VV" else 1.0)
+
+
+class ReferenceValues:
+    """Values of another database (``reference``) expressed for the rows of ``doc``.
+
+    For a row: the value it would need for its coefficient to equal the reference's, with the document's other
+    terms of that coefficient as they are (one term per coefficient, the usual case: simply the reference's
+    number). ``None`` when the reference does not have the parameter at all."""
+
+    def __init__(self, doc: "TDBDocument", reference: "TDBDocument"):
+        self.doc, self.reference = doc, reference
+        self.ref_sum: Dict[tuple, float] = {}
+        self.ref_params = set()
+        for r in reference.rows:
+            k = term_key(r)
+            self.ref_sum[k] = self.ref_sum.get(k, 0.0) + effective(reference, r)
+            self.ref_params.add(k[:-1])
+        self.groups: Dict[tuple, List[Row]] = {}
+        for r in doc.rows:
+            self.groups.setdefault(term_key(r), []).append(r)
+
+    def value(self, row: Row) -> Optional[float]:
+        k = term_key(row)
+        if k[:-1] not in self.ref_params:
+            return None
+        others = sum(effective(self.doc, r) for r in self.groups.get(k, []) if r.rid != row.rid)
+        mult = row.multiplier if row.kind == "VV" else 1.0
+        if mult == 0:
+            return None
+        return (self.ref_sum.get(k, 0.0) - others) / mult

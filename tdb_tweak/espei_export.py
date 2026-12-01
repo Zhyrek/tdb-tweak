@@ -34,6 +34,9 @@ def tielines_from_entry(e: Dict) -> List[Tuple[float, list]]:
     if e["kind"] == "boundary":
         fr = {indep[0]: want[f"node|{indep[0]}"], indep[1]: want[f"node|{indep[1]}"]}
         return [(float(e["T"]), [_vertex(names[0], indep, fr), _vertex(names[1], indep)])]
+    if e["kind"] == "invariant4":                         # a four-phase reaction: all four at its temperature
+        verts = [_vertex(n, indep, {el: want.get(f"{n}|{el}", cur[f"{n}|{el}"]) for el in indep}) for n in names]
+        return [(T, verts)]
     if e["kind"] == "tietriangle":
         verts = []
         for n in names:
@@ -73,9 +76,45 @@ def marked_to_dict(ds: ZPFDataset) -> dict:
             if v.phase not in phases:
                 phases.append(v.phase)
         values.append(row)
-    return {"components": els, "phases": phases, "conditions": {"P": 101325, "T": Ts},
-            "broadcast_conditions": False, "output": "ZPF", "values": values,
-            "reference": ds.reference or "marked by hand", "comment": ds.comment}
+    out = {"components": els, "phases": phases, "conditions": {"P": 101325, "T": Ts},
+           "broadcast_conditions": False, "output": "ZPF", "values": values,
+           "reference": ds.reference or "marked by hand", "comment": ds.comment}
+    if getattr(ds, "weight", 1.0) != 1.0:
+        out["weight"] = float(ds.weight)
+    return out
+
+
+def weighted_copy(src_folder: str, dst_folder: str, overrides: Dict[str, Dict]) -> int:
+    """Copy an ESPEI datasets folder, applying tdb-tweak's dataset settings to the copies:
+    ``overrides`` maps a dataset's real path to {"weight": w, "enabled": bool}; weight 0 or not enabled →
+    ``"disabled": true``.  Returns the number of datasets changed."""
+    import os
+    import shutil
+    n = 0
+    real = {os.path.realpath(k): v for k, v in overrides.items()}
+    for root, _, files in os.walk(src_folder):
+        rel = os.path.relpath(root, src_folder)
+        out_dir = os.path.normpath(os.path.join(dst_folder, rel))
+        os.makedirs(out_dir, exist_ok=True)
+        for f in files:
+            src, dst = os.path.join(root, f), os.path.join(out_dir, f)
+            o = real.get(os.path.realpath(src))
+            if not f.endswith(".json") or o is None:
+                shutil.copy2(src, dst)
+                continue
+            with open(src) as fh:
+                d = json.load(fh)
+            changed = False
+            if not o.get("enabled", True) or o.get("weight", 1.0) <= 0:
+                changed = not d.get("disabled", False)
+                d["disabled"] = True
+            elif float(d.get("weight", 1.0)) != float(o.get("weight", 1.0)):
+                d["weight"] = float(o["weight"])
+                changed = True
+            n += changed
+            with open(dst, "w") as fh:
+                json.dump(d, fh, indent=1)
+    return n
 
 
 def write(path: str, d: dict) -> str:

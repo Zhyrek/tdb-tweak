@@ -87,7 +87,7 @@ def axis_labels(view: View) -> Tuple[str, str]:
 def draw_ternary_frame(ax, view: View, grid: float = 0.1):
     A, B, C = (e.capitalize() for e in view.elements)
     tri = np.array([[0, 0], [1, 0], [0.5, U.SQ3], [0, 0]])
-    ax.plot(tri[:, 0], tri[:, 1], color="black", lw=1.0, zorder=1.5)
+    ax.plot(tri[:, 0], tri[:, 1], color="black", lw=1.0, zorder=1.5, gid="frame")
     segs = []
     for g in np.arange(grid, 1.0 - 1e-9, grid):
         # lines of constant B, C and A
@@ -95,16 +95,16 @@ def draw_ternary_frame(ax, view: View, grid: float = 0.1):
             x0, y0 = U.tri_to_xy(b0, c0)
             x1, y1 = U.tri_to_xy(b1, c1)
             segs.append([(float(x0), float(y0)), (float(x1), float(y1))])
-    ax.add_collection(LineCollection(segs, colors="#d0d0d0", linewidths=0.5, zorder=0.5))
+    ax.add_collection(LineCollection(segs, colors="#d0d0d0", linewidths=0.5, zorder=0.5, gid="frame"))
     unit = "wt." if U.is_mass(view.x_unit) else ""
-    ax.text(-0.03, -0.03, A, ha="right", va="top", fontsize=11)
-    ax.text(1.03, -0.03, B, ha="left", va="top", fontsize=11)
-    ax.text(0.5, U.SQ3 + 0.03, C, ha="center", va="bottom", fontsize=11)
+    ax.text(-0.03, -0.03, A, ha="right", va="top", fontsize=11, gid="frame")
+    ax.text(1.03, -0.03, B, ha="left", va="top", fontsize=11, gid="frame")
+    ax.text(0.5, U.SQ3 + 0.03, C, ha="center", va="bottom", fontsize=11, gid="frame")
     for g in np.arange(0.2, 1.0 - 1e-9, 0.2):
         x, y = U.tri_to_xy(g, 0)
-        ax.text(float(x), -0.025, f"{g * 100:.0f}", ha="center", va="top", fontsize=7, color="#555")
+        ax.text(float(x), -0.025, f"{g * 100:.0f}", ha="center", va="top", fontsize=7, color="#555", gid="frame")
         x, y = U.tri_to_xy(0, g)
-        ax.text(float(x) - 0.02, float(y), f"{g * 100:.0f}", ha="right", va="center", fontsize=7, color="#555")
+        ax.text(float(x) - 0.02, float(y), f"{g * 100:.0f}", ha="right", va="center", fontsize=7, color="#555", gid="frame")
     ax.set_aspect("equal")
     ax.axis("off")
     ax.set_title(f"{A}-{B}-{C}  {U.t_from_K(view.temperature, view.t_unit):.6g} {view.t_unit}"

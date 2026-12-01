@@ -10,7 +10,8 @@ For every data tie-line at temperature T:
 3. the driving force of each vertex is the distance of its phase from the hyperplane: for a known composition
    ``μ·x − G(x)``; for an unknown one (``null`` in the dataset) the largest ``μ·x − G`` over the phase's states.
 
-A perfect fit has all driving forces 0.  The score is the RMS over all vertices, in J/mol.
+A perfect fit has all driving forces 0.  The score is the RMS over all vertices, in J/mol (datasets with weight 0
+left out); the dataset weights act in the fits (ESPEI's ``weight``: the uncertainty is σ / weight).
 """
 from __future__ import annotations
 
@@ -176,6 +177,10 @@ def zpf_score(engine, request, values: Dict[str, float], datasets: Sequence[ZPFD
     for p, w, d in good:
         per.setdefault(p, []).append(d)
     per_ds = {p: (float(np.sqrt(np.mean(np.square(v)))), len(v)) for p, v in per.items()}
+    # the score stays a physical driving force (J/mol, unweighted); a dataset with weight 0 is left out of it.
+    # The weights act in the fits (σ / weight, as in ESPEI).
+    wt = {d.path: float(getattr(d, "weight", 1.0)) for d in datasets}
+    good = [(p, w, d) for p, w, d in good if wt.get(p, 1.0) > 0]
     if not good:
         return ZPFScore(0.0, 0, per_ds, [], len(dfs), per_point, per_tieline)
     worst = sorted(((abs(d), w) for p, w, d in good), key=lambda t: -t[0])[:8]

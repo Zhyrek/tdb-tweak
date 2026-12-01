@@ -44,12 +44,16 @@ def diagram_tag(e: Dict) -> str:
 
 
 def entry_label(e: Dict) -> str:
+    if e.get("high"):
+        from .optimize import reaction_text
+        kind = {"invariant4": "four-phase", "congruent": "congruent"}.get(e["kind"], "")
+        return reaction_text(e["names"], e["high"]) + f"  (forced{' ' + kind if kind else ''} reaction)"
     if e["kind"] == "boundary":
         return f"{e['names'][0]} boundary of {e['names'][0]} + {e['names'][1]}"
     if e["kind"] == "congruent":
         return " = ".join(e["names"]) + "  (congruent)"
     if e["kind"] == "tietriangle":
-        return " + ".join(e["names"]) + "  (tie triangle)"
+        return " + ".join(e["names"]) + ("  (forced tie triangle)" if e.get("forced") else "  (tie triangle)")
     return " + ".join(e["names"])
 
 
@@ -259,13 +263,18 @@ class OptPanel(QWidget):
         self.fit_zpf = QCheckBox("Fit the loaded ZPF data")
         self.fit_zpf.setToolTip("Also minimise the driving forces of the loaded (ticked) ZPF datasets of the targets' "
                                 "systems, σ = 1000 J/mol per point. Works without any dragged target too.")
+        self.fit_thermo = QCheckBox("Fit the thermochemical data")
+        self.fit_thermo.setToolTip("Also fit the loaded (ticked) thermochemical datasets of the targets' systems "
+                                   "(enthalpies, entropies, heat capacities, activities) with ESPEI's uncertainties "
+                                   "and dataset weights. With the ZPF data too, the diagram cannot improve at the "
+                                   "expense of the energies.")
         self.reject_art = QCheckBox("Reject steps that create artifacts")
         self.reject_art.setChecked(True)
         self.reject_art.setToolTip("A step that creates a new artifact (a solid stable at 4000-6000 K, a high-T "
                                    "miscibility gap, ...) is shortened instead; checked with Diagram ▸ Check for "
                                    "Artifacts' scan")
         dr.addWidget(self.fit_zpf)
-        dr.addWidget(self.reject_art)
+        dr.addWidget(self.fit_thermo)
         dr.addStretch(1)
         self.live = QCheckBox("Live drag: parameters follow the handle")
         self.live.setChecked(True)
@@ -275,6 +284,7 @@ class OptPanel(QWidget):
                              "per-iteration limit of change it is accurate; beyond, the dots stop following: release "
                              "and press again. One undo step per drag.")
         dr2 = QHBoxLayout()
+        dr2.addWidget(self.reject_art)
         dr2.addWidget(self.live)
         dr2.addStretch(1)
         hr.addWidget(QLabel("Total change ≤"))
@@ -350,7 +360,7 @@ class OptPanel(QWidget):
         meta = []
         for i, e in enumerate(entries):
             meta.append((i, "head"))
-            if e["kind"] != "tietriangle" and len(e.get("elements", [])) != 3:
+            if (e["kind"] != "tietriangle" and len(e.get("elements", [])) != 3) or e["kind"] == "invariant4":
                 meta.append((i, "T"))
             for k in e["want_x"]:
                 meta.append((i, k))
@@ -439,7 +449,7 @@ class OptPanel(QWidget):
         for e in self.entries:
             cx = e["cur_x"]
             corners = {}
-            if e["kind"] == "tietriangle":
+            if e["kind"] in ("tietriangle", "invariant4"):
                 els = e["elements"]
                 corners = {n: (cx[f"{n}|{els[1]}"], cx[f"{n}|{els[2]}"]) for n in e["names"]}
             elif e["kind"] in ("invariant", "boundary") and e.get("direction") is None:
@@ -466,7 +476,7 @@ class OptPanel(QWidget):
                 x_target=x_target,
                 T_tol=self.t_tol.value(), x_tol=self.x_tol.value() / 100, kind=e["kind"],
                 x_guess=float(next(iter(cx.values()))) if cx else 0.5, corners_guess=corners, req=e.get("req"),
-                point=point, direction=direction))
+                point=point, direction=direction, force=bool(e.get("forced")), high=tuple(e.get("high", ()))))
         return out
 
     # ----------------------------------------------------------------------------------------- variables
@@ -594,7 +604,8 @@ class OptPanel(QWidget):
                            check_metastable=True, reject_metastable=self.reject.isChecked(),
                            norm_weight=self.norm_weight(), norm_center=self.norm_center.currentData(),
                            max_total=self.max_total.value(), hold_others=self.hold_others.isChecked(),
-                           fit_zpf=self.fit_zpf.isChecked(), reject_artifacts=self.reject_art.isChecked())
+                           fit_zpf=self.fit_zpf.isChecked(), fit_thermo=self.fit_thermo.isChecked(),
+                           reject_artifacts=self.reject_art.isChecked())
 
     # ----------------------------------------------------------------------------------------- history
     def clear_history(self):
@@ -603,7 +614,7 @@ class OptPanel(QWidget):
         self.changes.setRowCount(0)
 
     def _hist_headers(self, n_targets: int):
-        heads = ["#", "max |r|", "norm / ZPF"] + [f"{k + 1}: T / x" for k in range(n_targets)] + ["note"]
+        heads = ["#", "max |r|", "norm / data"] + [f"{k + 1}: T / x" for k in range(n_targets)] + ["note"]
         self.hist.setColumnCount(len(heads))
         self.hist.setHorizontalHeaderLabels(heads)
         self.hist.horizontalHeader().setSectionResizeMode(len(heads) - 1, QHeaderView.ResizeMode.Stretch)
@@ -614,7 +625,8 @@ class OptPanel(QWidget):
         n = self.hist.rowCount()
         self.hist.insertRow(n)
         cells = [str(it.index), f"{it.residual:.3g}",
-                 f"{it.norm:.3g}" + (f" / {it.zpf_rms:.0f} J/mol" if it.zpf_rms is not None else "")]
+                 f"{it.norm:.3g}" + (f" / {it.zpf_rms:.0f} J/mol" if it.zpf_rms is not None else "")
+                 + (f" / {it.thermo_rms:.2g}σ" if it.thermo_rms is not None else "")]
         for T, x in it.points:
             xs = sorted(set(round(v * 100, 4) for v in x.values()))
             cells.append(f"{U.t_from_K(T, self.t_unit):.6g} / " + ", ".join(f"{v:.4g}" for v in xs))
