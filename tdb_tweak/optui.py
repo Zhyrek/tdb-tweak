@@ -753,8 +753,11 @@ class OptController:
                 item = dict(kind="congruent", names=names, T=T0, spaces=spaces, elements=els,
                             cur_x={names[0]: x}, fixed_x=bool(lines), compound=lines[0] if lines else "")
             else:
-                # X (the first chosen) in the middle, Y left of it, Z right
-                xs = {names[0]: x0, names[1]: x0 - 0.08, names[2]: x0 + 0.08}
+                # X (the first chosen) at the click, in the middle; Y to its left and Z to its right, each at
+                # the nearest point of its own boundaries at about this T (else 0.08 away)
+                xs = {names[0]: x0}
+                for n, side in ((names[1], -1), (names[2], 1)):
+                    xs[n] = self._boundary_x_near(n, T0, x0, side) or float(np.clip(x0 + 0.08 * side, 0, 1))
                 for n in names:
                     if fixed_x(n) is not None:
                         xs[n] = fixed_x(n)[0]
@@ -768,6 +771,19 @@ class OptController:
                 pos = {names[0]: p.copy()}
                 for n, vx in zip(names[1:], ([0.0, 0.0], [1.0, 0.0], [0.0, 1.0])):
                     pos[n] = p + 0.1 * (np.array(vx) - p)
+            # better: where each phase is on the map (its nearest boundary point; two composition sets of one
+            # phase apart), keeping the fallback position when nothing is near
+            inner = names[0] if typ == "E" else names[3] if typ == "P" else None
+            placed: Dict[str, np.ndarray] = {}
+            for n in names:
+                if n == inner:
+                    placed[n] = pos[n]
+                    continue
+                taken = [q_ for m, q_ in placed.items() if base_phase(m) == base_phase(n)]
+                got = self._boundary_point_near(n, pos[n], taken)
+                placed[n] = got if got is not None else pos[n]
+            if _sides_ok([placed[n] for n in names], [n in high for n in names]):
+                pos = placed                  # (else the plain layout, which has the right arrangement)
             cur = {}
             for n, q in pos.items():
                 sp = spaces.get(base_phase(n))
@@ -783,6 +799,40 @@ class OptController:
         item.update(forced=True, high=high, req=res.request)
         self._add_forced(item, "Forced reaction added: drag the handles to where it should be (type its T in the "
                                "Want column), then Run.")
+
+    def _boundary_x_near(self, n: str, T: float, x0: float, side: int) -> Optional[float]:
+        """Binary: the composition of phase n's boundary nearest x0 on one side (side −1: left, +1: right), within
+        20 K of T."""
+        best = None
+        for b in self._boundary_curves():
+            for ph, X in ((b.phase, b.x), (b.partner, b.partner_x)):
+                if base_phase(ph) != base_phase(n) or X is None:
+                    continue
+                X, Ys = np.asarray(X, dtype=float), np.asarray(b.y, dtype=float)
+                ok = (np.abs(Ys - T) < 20) & ((X - x0) * side > 0.005)
+                if np.any(ok):
+                    i = int(np.argmin(np.where(ok, np.abs(X - x0), np.inf)))
+                    if best is None or abs(X[i] - x0) < abs(best - x0):
+                        best = float(X[i])
+        return best
+
+    def _boundary_point_near(self, n: str, q, taken) -> Optional[np.ndarray]:
+        """Ternary: the point of phase n's boundaries nearest q (within 0.15), away from ``taken`` points."""
+        best = None
+        for b in self._boundary_curves():
+            for ph, X, Y in ((b.phase, b.x, b.y), (b.partner, b.partner_x, b.partner_y)):
+                if Y is None or base_phase(ph) != base_phase(n):
+                    continue
+                P = np.c_[X, Y]
+                d = np.hypot(P[:, 0] - q[0], P[:, 1] - q[1])
+                for t_ in taken:
+                    d = np.where(np.hypot(P[:, 0] - t_[0], P[:, 1] - t_[1]) < 0.1, np.inf, d)
+                if not np.any(np.isfinite(d)):
+                    continue
+                i = int(np.nanargmin(d))
+                if d[i] < 0.15 and (best is None or d[i] < best[0]):
+                    best = (d[i], P[i].copy())
+        return None if best is None else best[1]
 
     def _add_forced(self, item: Dict, message: str):
         self.entries.append(new_entry(item))
@@ -1148,6 +1198,18 @@ def _outline(X, Y):
         xs += [X[i], X[j], np.nan]
         ys += [Y[i], Y[j], np.nan]
     return np.array(xs), np.array(ys)
+
+
+def _sides_ok(points, high_flags) -> bool:
+    """True when compositions are arranged as the reaction: the amounts ν balancing them (Σ ν_i x_i = 0,
+    Σ ν_i = 0) put the high-temperature phases on one side and the others on the other."""
+    P = np.asarray(points, dtype=float).reshape(len(points), -1)
+    A = np.vstack([np.ones(len(P)), P.T])
+    nu = np.linalg.svd(A)[2][-1]
+    s_ = np.array([1.0 if h else -1.0 for h in high_flags])
+    if s_ @ nu < 0:
+        nu = -nu
+    return bool(np.all(np.sign(nu) == s_) and np.min(np.abs(nu)) > 1e-3)
 
 
 def _set_names(chosen: List[str]) -> List[str]:

@@ -210,18 +210,27 @@ Run the tests with `.venv/bin/python -m pytest`.
       **class II** W + X → Y + Z (U type, a quadrilateral with diagonals W–X and Y–Z), **class III**
       X + Y + Z → W. T is free (a four-phase reaction is invariant); its target is typed in the Want column. It is
       drawn on the section it was added on, with every pair of corners joined.
-    * The reaction need not exist: it is solved from the handles (each phase started from its own equilibrium at
-      the handle's composition), and besides T and the compositions three things are required of it: it is the
-      stable state, with every other phase at least 50 J/mol above its tie plane (a phase's own curve away from its
-      corner only must not go below it); its phases are on the chosen sides of the mass balance (e.g. a eutectic's
-      liquid between the solids); and it runs the chosen way, i.e. the side stable above has the higher entropy.
-      The history notes say which of these is still missing.
+    * The reaction need not exist. With its T ticked (the default) and at least one composition, it is evaluated
+      at that point as ESPEI evaluates ZPF data: each phase alone at its wanted composition (its own global minimum
+      there) gives G and μ, and each phase's distance from their common plane must go to 0 (20 J/mol tolerance) —
+      which is exactly the reaction at that T and those compositions. Only single-phase solves are needed, so this
+      works however far the database is from the reaction, and several reactions at different temperatures can
+      be forced together. A phase whose composition is unticked counts at its best point. With T unticked the
+      reaction is solved for instead (T free), which needs handles near an existing three- or four-phase state.
+    * Besides that, three things are required: it is the stable state, with every other phase at least 50 J/mol
+      above its tie plane (a phase's own curve away from its corner only must not go below it); its phases are on
+      the chosen sides of the mass balance (e.g. a eutectic's liquid between the solids; handles placed otherwise
+      stop the run with a message, since parameters cannot move them); and it runs the chosen way, i.e. the side
+      stable above has the higher entropy. The history notes say which of these is still missing.
+    * New handles start where each phase is on the map (its nearest boundary), when that gives the chosen
+      arrangement.
     * Example (Cu-Mg): forcing L → FCC + CuMg2 at 820 K, x(L) = 0.45, x(FCC) = 0.08 with five parameters: the
       Laves phase starts 6290 J/mol more stable; after 3 iterations the eutectic is on the map at 819.9 K and Laves
       only forms below 503 K.
     * Example (Al-Cr-Ni): from rough handles, L → L12 + B2 + B2#2 (class I) is found at 1556.2 K; asked for as
       class III it reports "runs the other way (ΔS −11 J/mol/K)", as class II "phases not on their sides"; a 1600 K
-      target is met in one iteration.
+      target is met in one iteration. Given at a point (1600 K and four compositions), it is met in one iteration
+      and the exact solver then finds it at 1599.8 K within 0.004 of each composition.
   * **Stoichiometry:** each phase's reachable compositions come from its sublattice model:
     * a single composition (line compound): its handle is grey and cannot move, and its composition is not a target;
       on a binary invariant, pressing it drags the temperature line instead;

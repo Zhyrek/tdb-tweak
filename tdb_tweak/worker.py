@@ -243,6 +243,7 @@ class MapRunner(QObject):
     def _on_failed(self, job, msg):
         if job == self._job:
             self.running = False
+            self.failed_opt = self.optimizing          # (read by the window: an optimiser run, not a map)
             self.optimizing = False
             self.failed.emit(msg)
 

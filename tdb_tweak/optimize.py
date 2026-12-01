@@ -250,11 +250,14 @@ def _residuals(T, x, tgt: InvariantTarget) -> np.ndarray:
     A boundary node's T is where its composition is evaluated, not a residual.  A forced tie triangle adds one
     residual last: how much more stable the most stable other phase is than its tie plane."""
     r = []
-    if tgt.T_target is not None and tgt.kind != "boundary":
-        r.append((T - tgt.T_target) / tgt.T_tol)
-    for k, xt in tgt.x_target.items():
-        if xt is not None:
-            r.append((x[k] - xt) / tgt.x_tol)
+    if point_mode(tgt):                          # each phase's distance from the common plane at the wanted point
+        r += [x[f"df|{n}"] / DF_TOL for n in tgt.phases]
+    else:
+        if tgt.T_target is not None and tgt.kind != "boundary":
+            r.append((T - tgt.T_target) / tgt.T_tol)
+        for k, xt in tgt.x_target.items():
+            if xt is not None:
+                r.append((x[k] - xt) / tgt.x_tol)
     if tgt.force:
         r.append(max(0.0, x[FORCE_KEY] + 2 * FORCE_MARGIN) / FORCE_MARGIN)
     if tgt.force and tgt.high:
@@ -384,6 +387,194 @@ class _Stability:
                     if got - off > best:
                         best, which = got - off, ph
         return best, which
+
+    def phase_max(self, phase: str, mu, T: float, pt=None, conds=None) -> Tuple[float, Optional[np.ndarray]]:
+        """(largest μ·x − G of one phase, the composition X there): a phase whose composition is not given."""
+        from pycalphad.core.composition_set import CompositionSet
+        mu = np.asarray(mu, dtype=float).ravel()
+        for ph, X, Y in self.sets:
+            if ph != phase:
+                continue
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                r = self._calc(self.engine.dbf, self.comps, [ph], T=float(T), P=101325.0, N=1, points=Y,
+                               model=self.models, phase_records=self.prf, output="GM", to_xarray=False)
+                df = X @ mu - np.asarray(r.GM).ravel()
+                df = np.where(np.isfinite(df), df, -np.inf)
+                k = int(np.argmax(df))
+                best, bx = float(df[k]), X[k]
+                if pt is not None:
+                    try:
+                        from pycalphad.property_framework.metaproperties import DormantPhase
+                        pr = self.prf[ph]
+                        cs = CompositionSet(pr)
+                        cs.update(np.array(Y[k, :pr.phase_dof], dtype=float), 1.0,
+                                  map_utils.get_statevars_array(conds, pr.state_variables))
+                        dp = DormantPhase(cs, None)
+                        rel = float(pt.get_property(dp.driving_force))
+                        if np.isfinite(rel) and rel > best:
+                            best, bx = rel, np.asarray(dp._compset.X, dtype=float)
+                    except Exception:
+                        pass
+            return best, bx
+        return float("nan"), None
+
+
+DF_TOL = 20.0               # J/mol: a forced reaction at a given point, each phase's distance from the common plane
+
+
+def point_mode(t: "InvariantTarget") -> bool:
+    """A forced reaction with its temperature given is evaluated at that point (_ReactionAtPoint) instead of being
+    solved for (which needs a start close enough to an existing three- or four-phase equilibrium).  It needs at
+    least one composition too (the common plane comes from the phases at their compositions)."""
+    return (t.force and t.kind in ("invariant", "invariant4", "congruent") and t.T_target is not None
+            and (t.kind == "congruent" or any(val is not None for val in t.x_target.values())))
+
+
+class _ReactionAtPoint:
+    """A forced reaction at its wanted T and compositions, evaluated as ESPEI evaluates ZPF data: each phase alone
+    at its wanted composition (its own global minimum there, so the ordering is right) gives G and μ; the common
+    plane is the mean of the μ (a least-squares plane through the (X, G) when only line compounds are given); each
+    phase's distance from it, μ·X − G, should be 0, and is 0 exactly when the reaction is there.  A phase whose
+    composition is not ticked counts at its best point (largest μ·X − G, relaxed).  Single-phase solves always
+    work, so this is defined for any parameters, also far from the reaction.  The stability, side and direction
+    checks are those of _Forced, on that plane."""
+
+    def __init__(self, engine, comps, models, prf, t: "InvariantTarget", stability: _Stability):
+        rq = t.req
+        self.engine, self.comps, self.models, self.prf = engine, comps, models, prf
+        self.els = sorted(c for c in comps if c != "VA")
+        self.indep = list(rq.elements[1:])
+        self.idx = [self.els.index(e) for e in self.indep]
+        self.names = list(t.phases)
+        self.kind, self.high, self.stab = t.kind, tuple(t.high), stability
+        self.T = float(t.T_target)
+        self.line = {n: is_line_compound(models[n.split("#")[0]]) for n in self.names}
+        self.want: Dict[str, Optional[np.ndarray]] = {}
+        for n in self.names:
+            if t.kind == "invariant4":
+                kb, kc = f"{n}|{self.indep[0]}", f"{n}|{self.indep[1]}"
+                xb, xc = t.x_target.get(kb), t.x_target.get(kc)
+                w = None if xb is None or xc is None else np.array([xb, xc])
+            elif t.kind == "congruent":
+                xv = next((val for val in t.x_target.values() if val is not None), None)
+                w = np.array([xv if xv is not None else t.x_guess])
+            else:
+                xv = t.x_target.get(n)
+                w = None if xv is None else np.array([xv])
+            if w is None and self.line[n] and n in t.corners_guess:
+                w = np.asarray(t.corners_guess[n], dtype=float)          # a line compound: its own composition
+            self.want[n] = w
+        self.prev: Dict[str, object] = {}
+        self.last_phase = ""
+        self.css = None
+
+    def _single(self, n: str, x: np.ndarray):
+        """(G, μ or None, composition set) of phase n alone at composition x and T (warm-started)."""
+        base = n.split("#")[0]
+        conds = {v.P: np.array(101325.0), v.N: np.array(1.0), v.T: np.array(self.T)}
+        cs = self.prev.get(n)
+        out = None
+        if cs is not None and not self.line[n]:
+            cs = copy.deepcopy(cs)
+            c2 = dict(conds)
+            for el, val in zip(self.indep, x):
+                c2[v.X(el)] = np.array([float(val)])
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    res = Solver(remove_metastable=False).solve([cs], c2)
+                if res.converged:
+                    out = (cs, np.asarray(res.chemical_potentials, dtype=float))
+            except Exception:
+                out = None
+        if out is None:
+            if self.line[n]:                     # its one composition: a sample is exact
+                cs = states_from_compositions(self.engine, self.comps, self.models, self.prf, [n], {n: x},
+                                              self.indep, self.T).stable_composition_sets[0]
+            else:
+                cs = _phase_minimum(self.engine, self.comps, self.models, self.prf, base, self.indep, x, self.T)
+                if cs is None:
+                    # the phase alone splits there (x inside its own miscibility gap): its state held at x,
+                    # from the nearest sample (metastable, but defined)
+                    cs = states_from_compositions(self.engine, self.comps, self.models, self.prf, [n], {n: x},
+                                                  self.indep, self.T).stable_composition_sets[0]
+            map_utils.update_cs_phase_frac(cs, 1.0)
+            cs.fixed = False
+            mu = None
+            if not self.line[n]:
+                c2 = dict(conds)
+                for el, val in zip(self.indep, x):
+                    c2[v.X(el)] = np.array([float(val)])
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        res = Solver(remove_metastable=False).solve([cs], c2)
+                    mu = np.asarray(res.chemical_potentials, dtype=float) if res.converged else None
+                except Exception:
+                    mu = None
+            out = (cs, mu)
+        cs, mu = out
+        g = np.zeros(1)
+        cs.phase_record.obj_2d(g, np.ascontiguousarray(np.asarray(cs.dof, dtype=float)[None, :]))
+        return float(g[0]), (None if self.line[n] else mu), cs
+
+    def _key_x(self, n: str, X: np.ndarray) -> Dict[str, float]:
+        if self.kind == "invariant4":
+            return {f"{n}|{self.indep[0]}": float(X[self.idx[0]]), f"{n}|{self.indep[1]}": float(X[self.idx[1]])}
+        return {n: float(X[self.idx[0]])}
+
+    def solve(self, start=None):
+        known = {n: self._single(n, w) for n, w in self.want.items() if w is not None}
+        if any(o is None for o in known.values()):
+            return None
+        mus = [o[1] for o in known.values() if o[1] is not None]
+        if mus:
+            mu = np.mean(mus, axis=0)
+        else:
+            if len(known) < len(self.els):
+                return None
+            A = np.array([np.asarray(o[2].X, dtype=float) for o in known.values()])
+            mu = np.linalg.lstsq(A, np.array([o[0] for o in known.values()]), rcond=None)[0]
+        css = {n: o[2] for n, o in known.items()}
+        mean_x = np.mean([np.asarray(c.X, dtype=float) for c in css.values()], axis=0)
+        conds = {v.P: np.array(101325.0), v.N: np.array(1.0), v.T: np.array(self.T)}
+        for el, i in zip(self.indep, self.idx):
+            conds[v.X(el)] = np.array([float(mean_x[i])])
+        pt = Point(conds, mu, [], list(css.values()))
+        x, dfs = {}, {}
+        for n in self.names:
+            if n in known:
+                G, _, cs = known[n]
+                X = np.asarray(cs.X, dtype=float)
+                dfs[n] = float(mu @ X - G)
+            else:
+                dfs[n], X = self.stab.phase_max(n.split("#")[0], mu, self.T, pt, conds)
+                if X is None:
+                    return None
+            x.update(self._key_x(n, X))
+            x[f"df|{n}"] = dfs[n]
+        corners: Dict[str, List[np.ndarray]] = {}
+        for n, c in css.items():
+            corners.setdefault(n.split("#")[0], []).append(np.asarray(c.X, dtype=float))
+        df, self.last_phase = self.stab.driving_force(mu, corners, list(css.values()), conds, self.T,
+                                                      own_allowance=FORCE_MARGIN)
+        x[FORCE_KEY] = df
+        if self.high and len(css) == len(self.names):
+            x[DIR_KEY], x[GEOM_KEY] = _reaction(self.names, [css[n] for n in self.names], self.high)
+        elif self.high:
+            x[DIR_KEY], x[GEOM_KEY] = DIR_MARGIN, 0.0          # (a phase without a composition: not checked)
+        ordered = [css[n] for n in self.names if n in css]
+        return self.T, x, ordered, conds, mu
+
+    def solve_robust(self):
+        self.prev = {}
+        return self.solve()
+
+    def accept(self, out):
+        self.css = out[2]
+        for n, cs in zip([n for n in self.names if self.want[n] is not None], out[2]):
+            self.prev[n] = copy.deepcopy(cs)
 
 
 class _Forced:
@@ -906,6 +1097,10 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
             f.update_parameters(upd)
 
     def make_solver(t: InvariantTarget):
+        if point_mode(t):
+            ctx = contexts[request_key(t.req)]
+            stab = _Stability(engine, ctx["comps"], ctx["models"], ctx["prf"], t.T_target)
+            return _ReactionAtPoint(engine, ctx["comps"], ctx["models"], ctx["prf"], t, stab)
         s_ = _make_solver(t)
         if s_ is None or not t.force or t.kind == "tietriangle":
             return s_
@@ -1076,14 +1271,20 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
 
     def pts(ev):
         extra = (FORCE_KEY, DIR_KEY, GEOM_KEY)
-        return [(float(o[0]), {k: v for k, v in o[1].items() if k not in extra}) for o in ev[0][:len(targets)]]
+        return [(float(o[0]), {k: v for k, v in o[1].items() if k not in extra and not k.startswith("df|")})
+                for o in ev[0][:len(targets)]]
 
     def forced_note(ev):
         out = []
         for t, o, s_ in zip(targets, ev[0], solvers):
             if t.force:
                 df = o[1][FORCE_KEY]
-                bits = ["stable" if df <= -FORCE_MARGIN else
+                bits = []
+                if point_mode(t):
+                    worst = max(abs(o[1][f"df|{n}"]) for n in t.phases)
+                    bits.append(f"phases {worst:.0f} J/mol from a common tangent" if worst > DF_TOL else
+                                "on a common tangent")
+                bits += ["stable" if df <= -FORCE_MARGIN else
                         f"{s_.last_phase} only {-df:.0f} J/mol less stable" if df <= 0 else
                         f"{s_.last_phase} {df:.0f} J/mol more stable"]
                 if t.high:
@@ -1134,7 +1335,27 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
     cur = evaluate(values, robust=True)
     if cur is None:
         set_values(values)
-        raise ValueError("could not solve every target at the current values")
+        bad = []
+        for t, s_ in zip(all_targets, solvers):
+            try:
+                if s_.solve_robust() is None:
+                    bad.append(t)
+            except Exception:
+                bad.append(t)
+        set_values(values)
+        what = "; ".join(f"{target_label(t)} ({t.req.kind}{f' {t.req.temperature:.6g} K' if t.req.kind == 'ternary' else ''})"
+                         for t in bad) or "one of the targets"
+        raise ValueError(f"could not solve {what} at the current values. Move its handles closer to where the "
+                         "phases are on the map, or give a forced reaction its temperature (then it is evaluated "
+                         "at that point and needs no solving)")
+    for t, o in zip(targets, cur[0]):
+        if point_mode(t) and t.high and GEOM_KEY in o[1] and o[1][GEOM_KEY] > GEOM_TOL and \
+                all(f"df|{n}" in o[1] for n in t.phases) and len(o[2]) == len(t.phases):
+            set_values(values)
+            raise ValueError(f"the handles of {target_label(t)} are not placed as that reaction: the phases "
+                             "consumed on cooling and those formed must be on opposite sides of the mass balance "
+                             "(a eutectic's liquid between the solids; class I/III: the single phase inside the "
+                             "triangle of the others; class II: W–X and Y–Z the quadrilateral's diagonals)")
     accept(cur)
     r = residuals(cur)
     n_t = len(r) - (len(cur[1][0]) if fit else 0)
@@ -1179,11 +1400,14 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
         set_values(values)
         rows = []                                     # (target index, "T" or x key, tolerance, target value)
         for ti, t in enumerate(all_targets):
-            if t.T_target is not None and t.kind != "boundary":
-                rows.append((ti, "T", t.T_tol, float(t.T_target)))
-            for k, xt in t.x_target.items():
-                if xt is not None:
-                    rows.append((ti, k, t.x_tol, float(xt)))
+            if point_mode(t):
+                rows += [(ti, f"df|{n}", DF_TOL, 0.0) for n in t.phases]
+            else:
+                if t.T_target is not None and t.kind != "boundary":
+                    rows.append((ti, "T", t.T_tol, float(t.T_target)))
+                for k, xt in t.x_target.items():
+                    if xt is not None:
+                        rows.append((ti, k, t.x_tol, float(xt)))
             if t.force:
                 rows.append((ti, FORCE_KEY, FORCE_MARGIN, -2 * FORCE_MARGIN))
             if t.force and t.high:

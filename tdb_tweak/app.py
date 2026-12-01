@@ -1041,8 +1041,9 @@ class MainWindow(QMainWindow):
         self.opt.failed(msg)
         self.cancel_btn.setEnabled(False)
         self._pending = None
-        self._log("mapping failed: " + msg)
-        self.state_lbl.setText("<span style='color:#b00'>● mapping failed (see Log)</span>")
+        what = "optimize" if getattr(self.runner, "failed_opt", False) else "mapping"
+        self._log(f"{what} failed: " + msg)
+        self.state_lbl.setText(f"<span style='color:#b00'>● {what} failed (see Log)</span>")
         self.tabs.setCurrentWidget(self.log)
         self._next_in_queue()
 

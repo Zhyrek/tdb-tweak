@@ -173,3 +173,48 @@ def test_four_phase_reaction_type_and_direction():
     assert "not on their sides" in run(("LIQUID", "B2#2")).iterations[0].note           # class II
     res = run(("LIQUID",), T=1600.0, n=4)                     # move it to 1600 K
     assert res.converged and abs(res.iterations[-1].T - 1600) < 2 and res.iterations[-1].note.endswith("stable")
+
+
+def test_forced_reaction_at_a_given_point():
+    # T and compositions given: evaluated at that point (no four-phase solve needed); checked with the exact solver
+    from tdb_tweak.optimize import InvariantTarget, OptSettings, Variable, optimize_invariant, point_mode
+    d = TDBDocument.from_file(ALCRNI)
+    for r in d.rows:
+        if r.kind == "COEF" and r.phase in ("LIQUID", "B2", "BCC_A2") and len(r.elements) >= 2:
+            d.live.add(r.rid)
+    e = Engine()
+    e.set_database(d.compute_text(), list(d.parameter_values()))
+    req = MapRequest("ternary", ("AL", "CR", "NI"), temperature=1575, xstep=0.04)
+    want = {"LIQUID": (0.30, 0.51), "L12_FCC": (0.364, 0.504), "B2": (0.164, 0.545), "B2#2": (0.685, 0.261)}
+    xt = {f"{n}|{el}": c[i] for n, c in want.items() for i, el in enumerate(("CR", "NI"))}
+    var = [Variable(s, "const") for s in ("TWKC00000", "TWKC00012", "TWKC00021", "TWKC00023")]
+    tgt = InvariantTarget(tuple(want), 1575, T_target=1600.0, x_target=xt, kind="invariant4", corners_guess=want,
+                          force=True, high=("LIQUID",))
+    assert point_mode(tgt)
+    res = optimize_invariant(e, req, d.parameter_values(), var, tgt, OptSettings(max_iter=6))
+    assert res.converged and "on a common tangent, stable" in res.iterations[-1].note, res.message
+    vals = d.parameter_values()
+    vals.update(res.iterations[-1].values)
+    free = InvariantTarget(tuple(want), 1600, x_target={k: None for k in xt}, kind="invariant4", corners_guess=want,
+                           force=True, high=("LIQUID",))
+    it = optimize_invariant(e, req, vals, var, free, OptSettings(max_iter=0)).iterations[0]
+    assert it.T == pytest.approx(1600, abs=1.0)
+    for k, val in xt.items():
+        assert it.x[k] == pytest.approx(val, abs=0.006)
+    # handles not arranged as the reaction (the liquid outside the others' triangle): a clear message
+    bad = dict(xt, **{"LIQUID|CR": 0.9, "LIQUID|NI": 0.05})
+    with pytest.raises(ValueError, match="not placed as that reaction"):
+        optimize_invariant(e, req, d.parameter_values(), var,
+                           InvariantTarget(tuple(want), 1575, T_target=1600.0, x_target=bad, kind="invariant4",
+                                           corners_guess=want, force=True, high=("LIQUID",)), OptSettings(max_iter=0))
+
+
+def test_reaction_side_check():
+    from tdb_tweak.optui import _sides_ok
+    assert _sides_ok([[0.5], [0.1], [0.9]], [True, False, False])          # eutectic: liquid between
+    assert not _sides_ok([[0.95], [0.1], [0.9]], [True, False, False])
+    pts = [[0.3, 0.3], [0.1, 0.1], [0.6, 0.1], [0.1, 0.6]]
+    assert _sides_ok(pts, [True, False, False, False])                       # class I: inside the triangle
+    assert not _sides_ok(pts, [True, True, False, False])
+    quad = [[0.1, 0.1], [0.5, 0.5], [0.5, 0.1], [0.1, 0.5]]                  # diagonals 0-1 and 2-3
+    assert _sides_ok(quad, [True, True, False, False]) and not _sides_ok(quad, [True, False, True, False])
