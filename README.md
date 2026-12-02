@@ -76,9 +76,12 @@ Run the tests with `.venv/bin/python -m pytest`.
     searching the axis edges again: about 40 % faster on Cu-Mg and 55 % on the Al-Cr-Ni section. The status line marks
     them "(fast)". A brand-new phase region that touches none of the old starting points could be missed, so F5
     always maps in full.
+  * **Pointer read-out:** on a ternary section the toolbar shows the composition under the pointer (e.g. "Al 40.0,
+    Cr 25.0, Ni 35.0 at.%", in the chosen unit) instead of plot coordinates.
   * **Right-click** on the diagram:
     * **Equilibrium here:** the phases at that point with the current parameters, with their fractions and
-      compositions.
+      compositions, and below them every phase that is not stable there: how many J/mol it lies above the
+      equilibrium's tangent plane at its closest composition (so how much it would have to come down to appear).
     * **G–x curve:** binaries. A window with every phase's Gibbs energy across composition at that temperature,
       relative to the line between the pure elements so the differences are visible. Common tangents of the
       equilibrium are dashed, and line compounds are points.
@@ -87,14 +90,22 @@ Run the tests with `.venv/bin/python -m pytest`.
       menu.
     The G–x and step windows follow your edits: they recompute 0.3 s after a change.
   * **Diagram ▸ Check for Artifacts** scans the current system for typical CALPHAD breakages:
-    * a solid stable at 4000–6000 K;
+    * a solid stable at 4000–6000 K. An element still solid on its own there (graphite melts near 4800 K) is
+      expected: its own solid near its corner is not counted, and a note says so. Every other solid still is. A gas
+      phase counts as fluid, not as a solid. The checks stop at 6000 K, the usual upper limit of SGTE-style data;
+      beyond it pycalphad only extrapolates the last temperature range;
     * a liquid miscibility gap at those temperatures;
     * a phase that on its own has a miscibility gap at 3000 or 5000 K (an inverted gap);
     * the liquid stable at 300 K, reported as a note;
+    * **a negative heat capacity** of a phase at fixed constitution (each endmember and the equal mixture), from
+      300 K up to the highest check temperature: Cp = −T·d²G/dT², typically from a T·ln T, T², T³ or 1/T term;
+    * **a jump in G or dG/dT where two temperature ranges of an edited parameter meet** (a coefficient changed in
+      one range but not the next; tiny jumps already in the file are not reported);
     * **parameters beyond their usual range per atom of the formula unit**, so that a 30-atom phase may carry a
       300 kJ/mol term: a 400 kJ/mol, b 100 J/mol/K, c 20, d 0.05, e 1e-5, f 1e7 per atom. The optimizer also
       rejects steps that push a parameter past its range.
-    The scan also runs automatically after every optimization.
+    A ternary scan covers the inside of the triangle and its three binary edges. The scan also runs automatically
+    after every optimization, and the optimizer rejects steps that create a new artifact.
   * **Global-min pdens** is the sampling density of mapping's global-minimum check, which takes most of the mapping
     time. Lowering it is faster but can miss phases.
   * **Solver:** pycalphad's solver, column generation, or **auto (fastest)**, the default when pycalphad-cg is
@@ -247,8 +258,10 @@ Run the tests with `.venv/bin/python -m pytest`.
   * **Several targets at once:** all targets are optimised together. A target you add but don't drag keeps its
     current position as the goal, so it **holds that feature in place**. For example, move the Laves melting point
     while holding the CuMg₂ melting point and the Mg-side eutectic.
-  * **Parameters:** "VV rows shown in table" uses every VV symbol listed in the parameter table after its filters;
-    "Selected table rows" uses only the selected rows, VV or plain coefficients. Any parameter can be unticked.
+  * **Parameters:** "Rows shown in table" uses every VV symbol listed in the parameter table after its filters (for
+    a TDB without VV symbols: every plain coefficient listed); "Selected table rows" uses only the selected rows, VV
+    or plain coefficients. Adding a target to an empty list fills in the VV symbols automatically, but never makes
+    plain coefficients parameters on its own. Any parameter can be unticked.
   * **Freezing phases:** "Vary parameters of:" has one tick box per phase. Untick a phase, e.g. LIQUID, to freeze
     every parameter of that phase; a VV symbol shared with a frozen phase is frozen too. The freeze is kept when the
     list is refilled. This is the simplest way to stop a fit from changing a phase that affects the whole diagram.
@@ -312,6 +325,11 @@ Run the tests with `.venv/bin/python -m pytest`.
     * **total-change cap:** over one run, a parameter moves at most N× its per-iteration limit, 5 by default;
     * **dominance note:** when one parameter carries more than 80 % of a step, the history says so, because the
       other parameters barely affect the targets and that one is being pushed hard.
+    * **parameter leverage:** after a run, each parameter's tooltip in "Parameters to vary" gives how many
+      tolerances the targets move when it moves by its per-iteration limit (at the start of the run). Parameters
+      with almost no leverage are greyed, and pairs that act almost identically on the targets (e.g. a and b of one
+      term against a single isotherm) are named under the result: the targets cannot tell them apart, so fitting
+      both lets them drift to large opposite values. Untick one, or add a target at another temperature.
   * **Side effects:** only the targets are constrained. Other features (e.g. a neighbouring eutectic) can still move,
     so add the ones that matter as held targets or use "Hold everything else", and vary only the parameters of the
     phases taking part.
@@ -333,8 +351,9 @@ Run the tests with `.venv/bin/python -m pytest`.
   parameters, 5 iterations with `backend: cg` took 8 s and raised ln p from −4886 to −4814.
 * **Files.**
   * **Save TDB** writes only the numbers that changed; the rest of the file stays byte-identical.
-  * **Projects** (`*.tdbtweak`) store the TDB path, subsystem, diagram settings, image calibrations, ZPF files and
-    any unsaved edits.
+  * **Projects** (`*.tdbtweak`) store the TDB path, subsystem, diagram settings, image calibrations, ZPF files,
+    any unsaved edits, the optimizer's targets (forced ones too), its chosen parameters and settings, and unsaved
+    marked points.
   * **Last session:** every minute and on quitting, the session is saved and reopened at the next start (start with
     `--fresh` to skip that). Unsaved edits are kept by the periodic save, as crash recovery, but not when you quit
     with "Discard". They are restored only if the TDB file is unchanged.
@@ -344,6 +363,11 @@ Run the tests with `.venv/bin/python -m pytest`.
     that change them noticeably are left out. The rounding is one undo step.
   * **Save as Next Version** (Ctrl+Alt+V) writes `name_v2.tdb`, then `_v3`, and so on. **Show Changes…** (Ctrl+D)
     is a line diff of your edits against the file as opened or last saved.
+  * **Export Clean TDB…** writes a copy for sharing or publication: every VV symbol written as its number into the
+    expressions that use it (`VV0021+VV0020*T` → `-34437.6+11.4282*T`), terms that become zero dropped, and the
+    `FUNCTION VVxxxx` lines no longer used removed. Before writing, every phase of the current system is compared
+    with the database as it is now (Gibbs energy at endmembers, the equal mixture and a few random constitutions at
+    300–2500 K); a difference is reported before anything is written. The open TDB keeps its VV symbols.
 
 ## Why redraws are fast
 

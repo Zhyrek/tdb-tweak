@@ -706,6 +706,64 @@ class TDBDocument:
                 edits.append((r.term.start, r.term.end, self._term_text(r, value=v)))
         return self._apply(edits)
 
+    def render_inlined(self) -> Tuple[str, int]:
+        """A clean copy for sharing: every VV symbol written as its number in the expressions it is used in, terms
+        that become zero dropped, and the FUNCTION VVxxxx definitions no longer used removed (one still used in an
+        expression the editor does not split, e.g. inside parentheses, is kept).  Edited plain coefficients are
+        written as in ``render``.  Returns (text, number of VV definitions removed)."""
+        edits = []
+        for rid, v in self.coef_values.items():
+            if v != self.coef_orig[rid]:
+                r = self.rows[rid]
+                edits.append((r.term.start, r.term.end, self._term_text(r, value=v)))
+        by_range: Dict[Tuple[int, int], List[Row]] = {}
+        for r in self.rows:
+            if r.kind == "VV":
+                by_range.setdefault((r.command_index, r.range_index), []).append(r)
+        inlined: Dict[str, int] = {}
+        for (ci, ri), rs in by_range.items():
+            n_terms = len(self.commands[ci].ranges[ri].terms)
+            zero = [r for r in rs if r.multiplier * self.vv_values[r.symbol] == 0]
+            keep_one = len(zero) == n_terms                # every term vanishes: the range still needs a "0"
+            for r in rs:
+                inlined[r.symbol] = inlined.get(r.symbol, 0) + 1
+                val = r.multiplier * self.vv_values[r.symbol]
+                if r in zero:
+                    if keep_one and r is zero[0]:
+                        edits.append((r.term.start, r.term.end, "0"))
+                    else:
+                        edits.append((r.term.start, r.term.end, ""))
+                    continue
+                rest = [f for f in r.term.nonnum_factors if f.rstrip("#") != r.symbol]
+                body = "*".join([fmt_number(abs(val))] + rest)
+                edits.append((r.term.start, r.term.end, ("-" if val < 0 else ("+" if r.term.has_op else "")) + body))
+        # VV definitions: remove those whose every use was inlined
+        uses: Dict[str, int] = {}
+        pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in self.vvdefs) + r")\b") if self.vvdefs else None
+        def_cmds = {d.command_index for d in self.vvdefs.values()}
+        if pat is not None:
+            for ci, c in enumerate(self.commands):
+                if ci in def_cmds:
+                    continue
+                for m in pat.finditer(c.text.upper()):
+                    uses[m.group(1)] = uses.get(m.group(1), 0) + 1
+        removed = 0
+        for name, d in self.vvdefs.items():
+            if uses.get(name, 0) <= inlined.get(name, 0):
+                c = self.commands[d.command_index]
+                end = c.end
+                while end < len(self.text) and self.text[end] in " \t":
+                    end += 1
+                if self.text.startswith("\r\n", end):
+                    end += 2
+                elif self.text.startswith("\n", end):
+                    end += 1
+                edits.append((c.start, end, ""))
+                removed += 1
+            elif self.vv_values[name] != self.vv_orig[name]:
+                edits.append((d.expr_start, d.expr_end, fmt_number(self.vv_values[name])))
+        return self._apply(edits), removed
+
     def compute_text(self) -> str:
         """Text for pycalphad: live coefficients become symbols (defined as FUNCTIONs at the end)."""
         # Values are pycalphad parameters, so the text holds placeholders (0): the text, and with it the compiled

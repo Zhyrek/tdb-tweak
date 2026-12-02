@@ -4,8 +4,14 @@
 * the liquid splitting into two liquids at very high temperature;
 * a solution phase that, on its own, has a miscibility gap at very high temperature ("inverted" gap, typically from
   large T-dependent interaction terms);
-* the liquid stable at room temperature (a note: it can be real, e.g. Ga or Hg systems).
-"""
+* the liquid stable at room temperature (a note: it can be real, e.g. Ga or Hg systems);
+* a negative heat capacity of a phase at fixed constitution (from T·ln T, T², T³, 1/T terms);
+* a jump in G or dG/dT where an edited parameter's temperature ranges meet (``continuity_findings``).
+
+The "very high" temperatures are 4000/6000 K (gaps: 3000/5000 K): 6000 K is the usual upper limit of SGTE-style
+data, beyond which pycalphad only extrapolates the last range, so the checks do not go higher.  An element still
+solid on its own there (graphite melts near 4800 K) is expected: its own solid near its corner is not counted (a
+note says so); any other solid still is.  A gas phase is fluid, not a solid."""
 from __future__ import annotations
 
 import itertools
@@ -30,8 +36,12 @@ class Finding:
     text: str
 
 
+EDGE = 1e-6           # "zero" amount of the third element on a ternary's binary edge
+
+
 def _grid(els: Sequence[str], step: float):
-    """Composition conditions over the whole system: {X(B): [...], X(C): [...]} as point lists."""
+    """Composition conditions over the whole system: {X(B): [...], X(C): [...]} as point lists (a ternary: the
+    inside and its three binary edges)."""
     if len(els) == 2:
         xs = np.round(np.arange(step / 2, 1.0, step), 6)
         return [{els[1]: float(x)} for x in xs]
@@ -39,7 +49,89 @@ def _grid(els: Sequence[str], step: float):
     for b in np.arange(step / 2, 1.0, step):
         for c in np.arange(step / 2, 1.0 - b, step):
             pts.append({els[1]: float(round(b, 6)), els[2]: float(round(c, 6))})
+    for t in np.round(np.arange(step / 2, 1.0, step), 6):
+        t = float(t)
+        pts += [{els[1]: t, els[2]: EDGE}, {els[1]: EDGE, els[2]: t}, {els[1]: t, els[2]: 1.0 - t - EDGE}]
     return pts
+
+
+def _fluid(phase: str) -> bool:
+    p = phase.split("#")[0].upper()
+    return p.startswith("LIQ") or p == "IONIC_LIQ" or p.startswith("GAS")
+
+
+def _corner(els: Sequence[str], el: str) -> Dict[str, float]:
+    n = len(els) - 1
+    return {o: (1.0 - n * EDGE if o == el else EDGE) for o in els[1:]}
+
+
+def _solid_corners(engine, comps, els, phases, models, prf, params, T: float) -> Dict[str, str]:
+    """{solid phase: element} for the elements still solid on their own at T (graphite, tungsten, ...): those
+    solids near that corner are expected there, not artifacts."""
+    out = {}
+    for el in els:
+        try:
+            res = _eq(engine, comps, phases, models, prf, params, T, _corner(els, el))
+        except Exception:
+            continue
+        for p, n, _ in res:
+            if not _fluid(p) and n > 0.5:
+                out[p.split("#")[0]] = el
+    return out
+
+
+def heat_capacity_findings(models, prf, phases, params=None, t_max: float = 6000.0) -> List[Finding]:
+    """A negative heat capacity of a phase at fixed constitution (its endmembers and the equal mixture of every
+    sublattice), from 300 K to t_max: Cp = -T d²G/dT² by central differences of the compiled Gibbs energy."""
+    out = []
+    Ts = np.arange(300.0, t_max + 1.0, 25.0)
+    h = 0.5
+    for p in phases:
+        m = models[p]
+        subl = [sorted(m.constituents[i], key=str) for i in range(len(m.constituents))]
+        ys = []
+        for combo in itertools.product(*[range(len(c)) for c in subl]):
+            ys.append([1.0 if j == k else 0.0 for k, c in zip(combo, subl) for j in range(len(c))])
+        if any(len(c) > 1 for c in subl):
+            ys.append([1.0 / len(c) for c in subl for _ in c])
+        ys = np.array(ys)
+        rec = prf[p]
+        nsv = len(rec.state_variables)
+        if ys.shape[1] != rec.phase_dof:
+            continue
+        TT = (Ts[:, None] + np.array([-h, 0.0, h])[None, :]).reshape(-1)          # T-h, T, T+h for each T
+        sv = {"N": 1.0, "P": 101325.0}
+        state = np.array([[sv.get(str(v_), 0.0) for v_ in rec.state_variables]] * len(TT))
+        it = [i for i, v_ in enumerate(rec.state_variables) if str(v_) == "T"]
+        if len(it) != 1 or nsv != 3:
+            continue
+        state[:, it[0]] = TT
+        worst = None
+        for y in ys:
+            dof = np.ascontiguousarray(np.hstack([state, np.tile(y, (len(TT), 1))]))
+            G = np.zeros(len(TT))
+            rec.obj_2d(G, dof)
+            G = G.reshape(-1, 3)
+            with np.errstate(invalid="ignore", over="ignore"):
+                cp = -Ts * (G[:, 0] - 2 * G[:, 1] + G[:, 2]) / h ** 2
+            bad = np.isfinite(cp) & (cp < -0.5)
+            if bad.any() and (worst is None or cp[bad].min() < worst[0]):
+                worst = (float(cp[bad].min()), float(Ts[bad].min()), float(Ts[bad].max()), y)
+        if worst is not None:
+            cp, lo, hi, y = worst
+            if np.all((y == 0) | (y == 1)):
+                k = 0
+                parts = []
+                for c in subl:
+                    parts.append(str(getattr(c[int(np.argmax(y[k:k + len(c)]))], "name", "")))
+                    k += len(c)
+                con = "endmember " + ":".join(parts)
+            else:
+                con = "all constituents mixed equally"
+            out.append(Finding("warning", f"{p} has a negative heat capacity (down to {cp:.3g} J/mol/K) between "
+                                          f"{lo:.0f} and {hi:.0f} K ({con}): check its "
+                                          f"T·ln T, T², T³ and 1/T terms"))
+    return out
 
 
 def _eq(engine, comps, phases, models, prf, params, T, comp):
@@ -68,22 +160,31 @@ def scan(engine, elements: Sequence[str], values: Dict[str, float], phases=None,
     grid = _grid(els, step)
     liquid = [p for p in phases if p.upper().startswith("LIQ") or p.upper() == "IONIC_LIQ"]
     out: List[Finding] = []
+    high_t, gap_t = HIGH_T, GAP_T
 
     def where(comp):
         return ", ".join(f"x({e.capitalize()})={x:.2f}" for e, x in comp.items())
 
     # 1, 2: what is stable at very high temperature
-    for T in HIGH_T:
+    for T in high_t:
         solids, gaps = {}, []
+        corner = _solid_corners(engine, comps, els, phases, models, prf, params, T)
+        for base, el in sorted(corner.items()):
+            out.append(Finding("note", f"{el.capitalize()} is still solid on its own at {T:.0f} K in this database "
+                                       f"({base}): {base} next to the liquid there is not counted as an artifact"))
         for comp in grid:
             try:
                 res = _eq(engine, comps, phases, models, prf, params, T, comp)
             except Exception:
                 continue
-            for p, n, _ in res:
+            for p, n, x in res:
                 base = p.split("#")[0]
-                if base not in liquid:
-                    solids.setdefault(base, comp)
+                if _fluid(base):
+                    continue
+                el = corner.get(base)
+                if el is not None and x[sorted(els).index(el)] > 0.9:
+                    continue                          # the high-melting element's own solid, near its corner
+                solids.setdefault(base, comp)
             if sum(1 for p, n, _ in res if p.split("#")[0] in liquid) >= 2:
                 gaps.append(comp)
         for p, comp in solids.items():
@@ -96,7 +197,7 @@ def scan(engine, elements: Sequence[str], values: Dict[str, float], phases=None,
     for p in phases:
         if is_line_compound(models[p]):
             continue
-        for T in GAP_T:
+        for T in gap_t:
             hit = None
             for comp in grid:
                 try:
@@ -121,6 +222,49 @@ def scan(engine, elements: Sequence[str], values: Dict[str, float], phases=None,
         if any(p.split("#")[0] in liquid and n > 0.01 for p, n, _ in res):
             out.append(Finding("note", f"the liquid is stable at {LOW_T:.0f} K ({where(comp)})"))
             break
+    # 5: negative heat capacities
+    out += heat_capacity_findings(models, prf, phases, t_max=high_t[1])
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------
+# temperature ranges of edited parameters
+# ---------------------------------------------------------------------------------------------------------
+def _basis(basis: str, T: float):
+    """(f(T), f'(T)) of a coefficient's basis function."""
+    lnT = np.log(T)
+    return {"const": (1.0, 0.0), "T": (T, 1.0), "TLNT": (T * lnT, lnT + 1.0), "T2": (T * T, 2 * T),
+            "T3": (T ** 3, 3 * T * T), "TINV": (1.0 / T, -1.0 / (T * T))}.get(basis, (0.0, 0.0))
+
+
+def continuity_findings(doc, elements, g_tol: float = 1.0, s_tol: float = 0.01) -> List[Finding]:
+    """Jumps in G or dG/dT where two temperature ranges of a PARAMETER meet, created by the edits (the change of the
+    jump against the TDB file as written: published functions may have tiny jumps of their own)."""
+    rows = [r for r in doc.rows_in(elements) if r.pname is not None and r.n_ranges > 1]
+    by_cmd: Dict[int, list] = {}
+    for r in rows:
+        by_cmd.setdefault(r.command_index, []).append(r)
+    out = []
+    for ci, rs in by_cmd.items():
+        if all(doc.value(r) == doc.original_value(r) for r in rs):
+            continue
+        bounds = sorted({r.trange[1] for r in rs if r.trange[1] is not None and r.range_index < r.n_ranges - 1})
+        for Tb in bounds:
+            dg = ds = 0.0
+            for r in rs:
+                side = 1.0 if r.trange[1] == Tb else (-1.0 if r.trange[0] == Tb else 0.0)
+                if not side:
+                    continue
+                delta = (doc.value(r) - doc.original_value(r)) * (r.multiplier if r.kind == "VV" else 1.0)
+                f, df = _basis(r.basis, Tb)
+                dg += side * delta * f
+                ds += side * delta * df
+            if abs(dg) > g_tol or abs(ds) > s_tol:
+                r0 = rs[0]
+                out.append(Finding("warning", f"{r0.pname.phase}, {r0.pname.term_label()}"
+                                              f"({r0.pname.constituent_text}): the edits make G jump by {dg:.4g} "
+                                              f"J/mol and dG/dT by {ds:.3g} J/mol/K at {Tb:g} K, where two of its "
+                                              f"temperature ranges meet"))
     return out
 
 

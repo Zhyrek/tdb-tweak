@@ -318,8 +318,13 @@ class Engine:
         result.compile_seconds = t_compile
         return result
 
-    def point(self, req: MapRequest, values: Dict[str, float], T: float, x: Dict[str, float]) -> List[Tuple]:
-        """Equilibrium at one point with the current parameters: [(phase, fraction, {element: x})]."""
+    def point(self, req: MapRequest, values: Dict[str, float], T: float, x: Dict[str, float],
+              dormant: bool = False):
+        """Equilibrium at one point with the current parameters: [(phase, fraction, {element: x})].
+
+        dormant: also how far each phase that is not stable is from becoming stable, returns (stable, others) with
+        others = [(phase, J/mol above the equilibrium's tangent plane, {element: x} of its closest state)],
+        closest first."""
         from pycalphad import Workspace
         els = [e.upper() for e in req.elements]
         comps = tuple(sorted(set(els) | {"VA"}))
@@ -343,7 +348,30 @@ class Engine:
         for p_, n_, x_ in zip(ph, NP, X):
             if str(p_) and np.isfinite(n_) and n_ > 1e-8:
                 out.append((str(p_), float(n_), {e: float(xx) for e, xx in zip(order, x_)}))
-        return out
+        if not dormant:
+            return out
+        others = []
+        try:
+            from pycalphad.mapping.primitives import Point
+            from .optimize import _Stability
+            mu = np.asarray(eq.MU).reshape(-1)
+            stable = {p_.split("#")[0] for p_, _, _ in out}
+            rest = {p_: models[p_] for p_ in phases if p_ not in stable}
+            if rest and np.all(np.isfinite(mu)):
+                stab = _Stability(self, comps, rest, prf, T, pdens=200)
+                try:
+                    pt = Point(conds, mu, [], list(wks.get_composition_sets()))
+                except Exception:
+                    pt = None
+                for p_ in rest:
+                    df, bx = stab.phase_max(p_, mu, T, pt, conds)
+                    if np.isfinite(df):
+                        others.append((p_, max(0.0, -df), {} if bx is None else
+                                       {e: float(xx) for e, xx in zip(order, bx)}))
+        except Exception:                                            # noqa: BLE001 - the probe still shows the rest
+            pass
+        others.sort(key=lambda t: t[1])
+        return out, others
 
     def _system(self, req: MapRequest, values: Dict[str, float]):
         els = [e.upper() for e in req.elements]

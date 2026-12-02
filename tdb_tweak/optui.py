@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 
 import numpy as np
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import QMenu
 
@@ -232,7 +233,7 @@ class OptController:
             self.entries.append(new_entry(item))
         self._sync_panel()
         if not self.panel._rows:
-            self.fill_variables(selection=False)
+            self.fill_variables(selection=False, auto=True)
         self.visible = True
         self.win.tabs.setCurrentWidget(self.panel)
         self.win.replot()
@@ -252,11 +253,24 @@ class OptController:
         self.panel.set_entries(self.entries, self.win.t_unit.currentText())
         self.panel.clear_history()
 
-    def fill_variables(self, selection: bool):
+    def fill_variables(self, selection: bool, auto: bool = False):
         w = self.win
         if w.doc is None:
             return
-        rows = selected_rows(w.params) if selection else [r for r in visible_rows(w.params) if r.kind == "VV"]
+        if selection:
+            rows = selected_rows(w.params)
+        else:
+            rows = [r for r in visible_rows(w.params) if r.kind == "VV"]
+            if not rows:
+                # a TDB without ESPEI VV symbols: the plain coefficients shown in the table, but only on request
+                # (making dozens of coefficients parameters by surprise would recompile and remap)
+                if auto:
+                    if any(r.kind == "COEF" for r in visible_rows(w.params)):
+                        w.statusBar().showMessage(
+                            "No VV symbols in this TDB: select the coefficients to vary in the parameter table and "
+                            "press 'Selected table rows' (or 'Rows shown in table' for all of them).", 10000)
+                    return
+                rows = [r for r in visible_rows(w.params) if r.kind == "COEF" and r.pname is not None]
         seen, uniq = set(), []
         for r in rows:
             if r.symbol not in seen:
@@ -273,11 +287,72 @@ class OptController:
         if new_live:
             w._log(f"{len(new_live)} coefficients became parameters; mapping again with them")
             w.redraw()
+        self._set_variable_rows(uniq)
+
+    def _set_variable_rows(self, rows):
+        w = self.win
+        seen = {r.symbol for r in rows}
         phases_of: Dict[str, set] = {}
         for r in w.doc.rows:
             if r.symbol in seen:
                 phases_of.setdefault(r.symbol, set()).add(r.phase or "(functions)")
-        self.panel.set_variable_rows(uniq, {r.symbol: w.doc.value(r) for r in uniq}, phases_of, doc=w.doc)
+        self.panel.set_variable_rows(rows, {r.symbol: w.doc.value(r) for r in rows}, phases_of, doc=w.doc)
+
+    # ------------------------------------------------------------------------------------------ projects
+    def state(self) -> Dict:
+        """Targets, chosen parameters and settings, for a project file."""
+        from .jsoncodec import encode
+        entries, skipped = [], 0
+        for e in self.entries:
+            try:
+                entries.append(encode(e))
+            except TypeError:
+                skipped += 1
+        if skipped:
+            self.win._log(f"{skipped} optimizer target(s) could not be stored in the project")
+        p = self.panel
+        variables = []
+        for i, r in enumerate(p._rows):
+            variables.append({"kind": r.kind, "symbol": r.symbol, "rid": r.rid,
+                              "use": p.var_table.item(i, 0).checkState() == Qt.CheckState.Checked,
+                              "limit": p.var_table.item(i, 3).text().strip()})
+        return {"entries": entries, "variables": variables, "settings": p.state()}
+
+    def restore(self, d: Optional[Dict]) -> bool:
+        """Back to a project's optimizer state; True when coefficients became parameters (a remap is needed)."""
+        from .jsoncodec import decode
+        w = self.win
+        d = d or {}
+        self.entries = []
+        for e in d.get("entries", []):
+            try:
+                self.entries.append(decode(e))
+            except Exception as ex:                               # noqa: BLE001 - one bad entry: skip it
+                w._log(f"an optimizer target could not be restored: {ex}")
+        self._sync_panel()
+        if d.get("settings"):
+            self.panel.apply_state(d["settings"])
+        rows, kept, new_live = [], [], False
+        if w.doc is not None:
+            by_vv = {r.symbol: r for r in w.doc.rows if r.kind == "VV"}
+            by_rid = {r.rid: r for r in w.doc.rows if r.kind == "COEF"}
+            for v in d.get("variables", []):
+                r = by_vv.get(v.get("symbol")) if v.get("kind") == "VV" else by_rid.get(v.get("rid"))
+                if r is None or any(x.symbol == r.symbol for x in rows):
+                    continue
+                if r.kind == "COEF" and r.rid not in w.doc.live:
+                    w.doc.live.add(r.rid)
+                    new_live = True
+                rows.append(r)
+                kept.append(v)
+            self._set_variable_rows(rows)
+            for i, v in enumerate(kept):
+                self.panel.var_table.item(i, 0).setCheckState(
+                    Qt.CheckState.Checked if v.get("use", True) else Qt.CheckState.Unchecked)
+                self.panel.var_table.item(i, 3).setText(v.get("limit", ""))
+        if self.entries:
+            self.visible = True
+        return new_live
 
     # ------------------------------------------------------------------------------------------ constraints
     def _constrain(self, e: Dict):
@@ -838,7 +913,7 @@ class OptController:
         self.entries.append(new_entry(item))
         self._sync_panel()
         if not self.panel._rows:
-            self.fill_variables(selection=False)
+            self.fill_variables(selection=False, auto=True)
         self.visible = True
         self.win.tabs.setCurrentWidget(self.panel)
         self.win.replot()
@@ -920,7 +995,7 @@ class OptController:
             return "no targets"
         req = next((e["req"] for e in self.entries if e.get("req") is not None), None) or w.build_request()
         if not self.panel._rows:
-            self.fill_variables(selection=False)
+            self.fill_variables(selection=False, auto=True)
         chosen = self.panel.chosen()
         if not chosen:
             return "Choose at least one parameter to vary."
@@ -1066,7 +1141,7 @@ class OptController:
             self.panel.status.setText("Targets with elements outside the edited set: " + "; ".join(bad))
             return
         if not self.panel._rows:
-            self.fill_variables(selection=False)
+            self.fill_variables(selection=False, auto=True)
         chosen = self.panel.chosen()
         if not chosen:
             self.panel.status.setText("Choose at least one parameter to vary.")
@@ -1110,11 +1185,34 @@ class OptController:
             extra = "<br><span style='color:#b35c00'>⚠ " + "<br>⚠ ".join(f.text for f in warn[:4]) + "</span>"
             for f in res.artifacts:
                 w._log(f"artifact check ({f.severity}): {f.text}")
+        extra += self._leverage_note(res)
         self.panel.set_running(False, f"{res.message} ({res.seconds:.1f} s). Applied iteration {k}; select "
                                       f"another and press Apply, or Ctrl+Z to undo.{extra}")
         w._log(f"optimize {len(res.targets)} target(s) ({'; '.join(target_label(t) for t in res.targets)}): "
                f"{res.message}, {len(res.variables)} parameters")
         self.apply_iteration(k, res)
+
+    @staticmethod
+    def _leverage_note(res) -> str:
+        """One line on parameters that barely act or that act alike (from the start of the run)."""
+        from .optimize import DEAD_LEVERAGE
+        lev = getattr(res, "leverage", None) or {}
+        if len(lev) < 2:
+            return ""
+        top = max(lev.values())
+        label = {v.name: v.name for v in res.variables}
+        dead = [label.get(n, n) for n, x in lev.items() if top > 0 and x <= DEAD_LEVERAGE * top]
+        parts = []
+        if dead:
+            parts.append(("barely acting: " + ", ".join(dead[:4]) + ("…" if len(dead) > 4 else "")))
+        col = getattr(res, "collinear", [])
+        if col:
+            parts.append("acting alike (the targets cannot tell them apart): "
+                         + ", ".join(f"{a} ~ {b}" for a, b, _ in col[:3]) + ("…" if len(col) > 3 else ""))
+        if not parts:
+            return ""
+        return "<br><span style='color:#555'>ℹ Parameters " + "; ".join(parts) + \
+            " — see the tooltips in the parameter list.</span>"
 
     def failed(self, msg: str):
         self.panel.set_running(False, "<span style='color:#b00'>" + msg.split("\n")[0] + "</span>")

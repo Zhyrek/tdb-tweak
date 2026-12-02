@@ -34,9 +34,22 @@ from .paramtable import ParamPanel
 from .tdbmodel import TDBDocument
 from .views import ResultCache, SavedView, auto_name, request_key, same_diagram, values_stamp
 from .worker import MapRunner
-from .zpf import ZPFDataset, load_paths, matching, temperatures
+from .zpf import ZPFDataset, ZPFTieline, ZPFVertex, load_paths, matching, temperatures
 
 KINDS = [("binary", "Binary T–x"), ("ternary", "Ternary isothermal"), ("isopleth", "Isopleth")]
+
+
+def _marked_to_json(ds: ZPFDataset) -> dict:
+    """Unsaved hand-marked points, kept in the project file."""
+    return asdict(ds)
+
+
+def _marked_from_json(d: dict) -> ZPFDataset:
+    d = dict(d)
+    d["tielines"] = [ZPFTieline(float(t["T"]), [ZPFVertex(**v) for v in t["vertices"]]) for t in d.get("tielines", [])]
+    ds = ZPFDataset(**d)
+    ds.marked = True
+    return ds
 
 
 def _spin(lo, hi, val, step, decimals=2, suffix=""):
@@ -446,6 +459,9 @@ class MainWindow(QMainWindow):
                                  "roundings that change the ZPF or thermochemical score are left out. One undo step.")
         fm.setToolTipsVisible(True)
         self._act(fm, "Show Changes…", self.show_changes, QKeySequence("Ctrl+D"))
+        self._act(fm, "Export Clean TDB…", lambda: self.export_clean_tdb()).setToolTip(
+            "A copy with every VV symbol written as its number, zero terms dropped and the VV FUNCTIONs removed "
+            "(checked against the current energies)")
         fm.addSeparator()
         self._act(fm, "Compare With TDB…", self.compare_with_tdb)
         self._act(fm, "Stop Comparing", self.stop_comparing)
@@ -561,6 +577,43 @@ class MainWindow(QMainWindow):
             return False
         path, _ = QFileDialog.getSaveFileName(self, "Save TDB as", self.doc.path or "", "TDB files (*.tdb)")
         return self._save_to(path) if path else False
+
+    def export_clean_tdb(self, path: Optional[str] = None) -> bool:
+        """A copy with the VV symbols inlined (TDBDocument.render_inlined), checked against the current energies."""
+        if self.doc is None:
+            return False
+        if not self.doc.vvdefs:
+            QMessageBox.information(self, "Export clean TDB", "This TDB has no VV symbols: Save TDB As… gives the "
+                                                              "same file.")
+            return False
+        if path is None:
+            base = os.path.splitext(self.doc.path or "untitled.tdb")[0]
+            path, _ = QFileDialog.getSaveFileName(self, "Export clean TDB", base + "-clean.tdb", "TDB files (*.tdb)")
+            if not path:
+                return False
+        text, removed = self.doc.render_inlined()
+        from .cleanexport import compare
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            diff, where = compare(self.doc.render(), text, self.subsystem)
+            problem = None if diff <= 1e-4 else f"its Gibbs energy differs by {diff:.3g} J/mol in {where}"
+        except Exception as ex:                                           # noqa: BLE001 - reported, user decides
+            problem = f"the check failed ({type(ex).__name__}: {ex})"
+        finally:
+            QApplication.restoreOverrideCursor()
+        if problem is not None:
+            ans = QMessageBox.warning(self, "Export clean TDB", f"The clean copy does not match the current "
+                                      f"database: {problem}. Write it anyway?",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No)
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        self._log(f"exported a clean TDB to {path}: {removed} VV symbols written into the expressions"
+                  + ("" if problem else f"; energies checked over {'-'.join(self.subsystem)}"))
+        self.statusBar().showMessage(f"Clean TDB written: {os.path.basename(path)}", 6000)
+        return True
 
     def tidy_values(self) -> int:
         """Round the edited values (File ▸ Tidy Values When Saving); returns how many changed."""
@@ -1010,17 +1063,16 @@ class MainWindow(QMainWindow):
             return
         msg = f"{res.n_lines} lines, {len(res.invariants)} invariants in {res.seconds:.2f} s" + \
             (" (fast)" if getattr(res, "warm", False) else "")
+        ck = self._ghost_result(res.request)
         if res.zpf is not None and res.zpf.n:
             msg += f"  ·  {res.zpf.text()}"
-        if getattr(res, "thermo", None) is not None and res.thermo.n:
-            msg += f"  ·  {res.thermo.text()}"
-            ckt = self._ghost_result(res.request)
-            if ckt is not None and getattr(ckt, "thermo", None) is not None and ckt.thermo.n:
-                msg += f" ({ckt.thermo.rms:.2g}σ)"
-            ck = self._ghost_result(res.request)
             if ck is not None and ck.zpf is not None and ck.zpf.n:
                 src = self._ghost_source(res.request)
                 msg += f" ({src[3] if src else 'ghost'} {ck.zpf.rms:.0f})"
+        if getattr(res, "thermo", None) is not None and res.thermo.n:
+            msg += f"  ·  {res.thermo.text()}"
+            if ck is not None and getattr(ck, "thermo", None) is not None and ck.thermo.n:
+                msg += f" ({ck.thermo.rms:.2g}σ)"
         if res.message:
             msg += f"  ({res.message})"
         self._log(f"map {'-'.join(res.request.elements)} ({res.request.kind}"
@@ -1032,8 +1084,15 @@ class MainWindow(QMainWindow):
             self._queue_ghost(res.request)
             if res.zpf is not None or getattr(res, "thermo", None) is not None:
                 self._refresh_zpf_list()
-                self.state_lbl.setToolTip("Worst ZPF points (driving force, J/mol):\n" + "\n".join(
-                    f"{a:8.0f}  {b}" for a, b in res.zpf.worst[:6]))
+                tips = []
+                if res.zpf is not None and res.zpf.worst:
+                    tips.append("Worst ZPF points (driving force, J/mol):\n" + "\n".join(
+                        f"{a:8.0f}  {b}" for a, b in res.zpf.worst[:6]))
+                th = getattr(res, "thermo", None)
+                if th is not None and th.worst:
+                    tips.append("Worst thermochemical points (σ):\n" + "\n".join(
+                        f"{a:8.2f}  {b}" for a, b in th.worst[:6]))
+                self.state_lbl.setToolTip("\n\n".join(tips))
         self._update_state_label(done=msg)
         self._next_in_queue()
 
@@ -1251,10 +1310,18 @@ class MainWindow(QMainWindow):
         if isinstance(result, str):
             text = head + "\n" + result
         else:
+            others = []
+            if isinstance(result, tuple):
+                result, others = result
             lines = [head]
             for ph, frac, comp in sorted(result, key=lambda t: -t[1]):
                 c = ", ".join(f"{e.capitalize()} {v * 100:.4g}" for e, v in comp.items())
                 lines.append(f"  {ph:<14s} {frac * 100:6.2f} %   ({c} at.%)")
+            if others:
+                lines.append("Not stable here (J/mol above the tangent plane, at its closest composition):")
+                for ph, df, comp in others[:6]:
+                    c = ", ".join(f"{e.capitalize()} {v * 100:.4g}" for e, v in comp.items())
+                    lines.append(f"  {ph:<14s} {df:8.0f}   ({c} at.%)" if c else f"  {ph:<14s} {df:8.0f}")
             text = "\n".join(lines)
         self._log(text.replace("\n", " | "))
         QToolTip.showText(getattr(self, "_probe_pos", self.canvas.mapToGlobal(self.canvas.rect().center())),
@@ -1266,8 +1333,8 @@ class MainWindow(QMainWindow):
         req = self.build_request()
         if req is None:
             return
-        self.statusBar().showMessage("checking for artifacts (solids at 4000-6000 K, high-T miscibility gaps, "
-                                     "liquid at 300 K)…", 5000)
+        self.statusBar().showMessage("checking for artifacts (solids far above the melting points, high-T "
+                                     "miscibility gaps, liquid at 300 K, negative heat capacities)…", 5000)
         vals = self.doc.parameter_values()
         self.runner.submit_scan(self.doc.compute_text(), list(vals), vals, req)
 
@@ -1275,12 +1342,15 @@ class MainWindow(QMainWindow):
         if isinstance(findings, str):
             QMessageBox.warning(self, "Artifact check", findings)
             return
-        from .artifacts import parameter_findings
-        findings = list(findings) + (parameter_findings(self.doc, self.subsystem) if self.doc is not None else [])
+        from .artifacts import continuity_findings, parameter_findings
+        if self.doc is not None:
+            findings = list(findings) + parameter_findings(self.doc, self.subsystem) + \
+                continuity_findings(self.doc, self.subsystem)
         if not findings:
-            QMessageBox.information(self, "Artifact check", "No artifacts found: no solid stable at 4000–6000 K, no "
-                                    "high-temperature miscibility gap, no liquid at 300 K, no parameter beyond its "
-                                    "per-atom range.")
+            QMessageBox.information(self, "Artifact check", "No artifacts found: no solid stable far above the "
+                                    "melting points, no high-temperature miscibility gap, no liquid at 300 K, no "
+                                    "negative heat capacity, no parameter beyond its per-atom range, no jump between "
+                                    "temperature ranges.")
             return
         for f in findings:
             self._log(f"artifact check ({f.severity}): {f.text}")
@@ -1868,8 +1938,7 @@ class MainWindow(QMainWindow):
 
     def fit_ranges_to_image(self):
         view = self.current_view()
-        cands = [e.cal for e in self.images if e.cal.visible and e.cal.kind == view.kind
-                 and tuple(e.cal.elements) == view.elements]
+        cands = [e.cal for e in self.images if self._image_on_view(e.cal, view)]
         if not cands or self.doc is None:
             QMessageBox.information(self, "Fit ranges", "No visible image for this diagram.")
             return
@@ -2087,6 +2156,9 @@ class MainWindow(QMainWindow):
             "zpf_tolerance": self.zpf_tol.value(),
             "table": {"sort": self.params.sort_combo.currentIndex(), "nonvv": self.params.show_nonvv.isChecked(),
                       "lower": self.params.show_lower.isChecked()},
+            "optimizer": self.opt.state(),
+            "marked": [_marked_to_json(z) for z in self.zpf if getattr(z, "marked", False)
+                       and not os.path.exists(z.path)],                 # saved ones are listed under "zpf"
         }
         if self.doc is not None:
             import hashlib
@@ -2160,6 +2232,11 @@ class MainWindow(QMainWindow):
                 x.enabled = ten.get(x.path, {}).get("enabled", True)
                 x.weight = float(ten.get(x.path, {}).get("weight", x.weight))
             self.thermo = tds
+        for m in d.get("marked", []):
+            try:
+                self.zpf.append(_marked_from_json(m))
+            except (KeyError, TypeError, ValueError) as ex:
+                self._log(f"marked points could not be restored: {ex}")
         self.zpf_tol.setValue(d.get("zpf_tolerance", 5))
         self._refresh_zpf_list()
         if self.doc is not None and d.get("locked"):
@@ -2181,6 +2258,9 @@ class MainWindow(QMainWindow):
             self._log("restored unsaved edits from the project")
             self.params.rebuild()
             self._update_title()
+        if self.opt.restore(d.get("optimizer")):
+            self._log("coefficients chosen for the optimizer became parameters; mapping again with them")
+            self.redraw()
         self.replot()
 
     # ===================================================================================== misc

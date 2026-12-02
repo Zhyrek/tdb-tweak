@@ -69,7 +69,7 @@ class _Worker(QObject):
                 self.engine = Engine()
             self.engine.set_database(compute_text, list(param_names))
             T, x = point
-            self.probe_ready.emit(point, self.engine.point(request, values, T, x))
+            self.probe_ready.emit(point, self.engine.point(request, values, T, x, dormant=True))
         except Exception as ex:
             self.probe_ready.emit(point, f"{type(ex).__name__}: {ex}")
 

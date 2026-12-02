@@ -73,6 +73,19 @@ def to_plot(view: View, x, y):
     return U.x_to_display(fr, [A, B, C], view.masses, view.x_unit, [B])[B], U.t_from_K(y, view.t_unit)
 
 
+def ternary_coord_text(view: View, x: float, y: float) -> str:
+    """The toolbar's pointer read-out on a ternary section: the composition in the display unit."""
+    b, c = U.xy_to_tri(x, y)
+    b, c = float(b), float(c)
+    a = 1.0 - b - c
+    if min(a, b, c) < -1e-9:
+        return ""
+    s = U.scale(view.x_unit)
+    unit = {"at.%": " at.%", "wt.%": " wt.%"}.get(view.x_unit, "")
+    fmt = "{:.1f}" if s == 100.0 else "{:.3f}"
+    return ", ".join(f"{e.capitalize()} {fmt.format(v * s)}" for e, v in zip(view.elements, (a, b, c))) + unit
+
+
 def axis_labels(view: View) -> Tuple[str, str]:
     comp = {"at.%": "at.%", "mole fraction": "mole fraction", "wt.%": "wt.%", "mass fraction": "mass fraction"}
     if view.kind in ("binary", "isopleth"):
@@ -235,6 +248,7 @@ def draw_all(fig, view: View, res: Optional[MapResult], datasets: Sequence[ZPFDa
     zpf_artists = draw_zpf(ax, view, datasets, colors)
     if view.kind == "ternary":
         draw_ternary_frame(ax, view)
+        ax.format_coord = lambda x, y: ternary_coord_text(view, x, y)
         if limits is None:
             ax.set_xlim(-0.06, 1.06)
             ax.set_ylim(-0.08, U.SQ3 + 0.08)

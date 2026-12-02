@@ -184,8 +184,9 @@ class OptPanel(QWidget):
         g2 = QGroupBox("Parameters to vary")
         l2 = QVBoxLayout(g2)
         b = QHBoxLayout()
-        vis = QPushButton("VV rows shown in table")
-        vis.setToolTip("Every VV symbol currently listed in the parameter table (after its filters)")
+        vis = QPushButton("Rows shown in table")
+        vis.setToolTip("Every VV symbol currently listed in the parameter table (after its filters); for a TDB "
+                       "without VV symbols, every coefficient listed")
         sel = QPushButton("Selected table rows")
         sel.setToolTip("Only the rows selected in the parameter table (VV or plain coefficients)")
         vis.clicked.connect(self.useVisibleRequested)
@@ -270,9 +271,9 @@ class OptPanel(QWidget):
                                    "expense of the energies.")
         self.reject_art = QCheckBox("Reject steps that create artifacts")
         self.reject_art.setChecked(True)
-        self.reject_art.setToolTip("A step that creates a new artifact (a solid stable at 4000-6000 K, a high-T "
-                                   "miscibility gap, ...) is shortened instead; checked with Diagram ▸ Check for "
-                                   "Artifacts' scan")
+        self.reject_art.setToolTip("A step that creates a new artifact (a solid stable far above the melting "
+                                   "points, a high-T miscibility gap, a negative heat capacity, ...) is shortened "
+                                   "instead; checked with Diagram ▸ Check for Artifacts' scan")
         dr.addWidget(self.fit_zpf)
         dr.addWidget(self.fit_thermo)
         dr.addStretch(1)
@@ -607,6 +608,33 @@ class OptPanel(QWidget):
                            fit_zpf=self.fit_zpf.isChecked(), fit_thermo=self.fit_thermo.isChecked(),
                            reject_artifacts=self.reject_art.isChecked())
 
+    # ----------------------------------------------------------------------------------------- projects
+    def state(self) -> Dict:
+        return {"t_tol": self.t_tol.value(), "x_tol": self.x_tol.value(), "rel": self.rel.value(),
+                "floors": {b: e.text() for b, e in self.floor_edits.items()}, "norm": self.norm.currentText(),
+                "norm_center": self.norm_center.currentData(), "max_iter": self.max_iter.value(),
+                "reject": self.reject.isChecked(), "hold_others": self.hold_others.isChecked(),
+                "max_total": self.max_total.value(), "fit_zpf": self.fit_zpf.isChecked(),
+                "fit_thermo": self.fit_thermo.isChecked(), "reject_art": self.reject_art.isChecked(),
+                "live": self.live.isChecked()}
+
+    def apply_state(self, d: Dict):
+        for key in ("t_tol", "x_tol", "rel", "max_iter", "max_total"):
+            if key in d:
+                w = getattr(self, key)
+                w.setValue(type(w.value())(d[key]))
+        for key in ("reject", "hold_others", "fit_zpf", "fit_thermo", "reject_art", "live"):
+            if key in d:
+                getattr(self, key).setChecked(bool(d[key]))
+        for b, txt in (d.get("floors") or {}).items():
+            if b in self.floor_edits:
+                self.floor_edits[b].setText(str(txt))
+        if "norm" in d:
+            self.norm.setCurrentText(str(d["norm"]))
+        i = self.norm_center.findData(d.get("norm_center"))
+        if i >= 0:
+            self.norm_center.setCurrentIndex(i)
+
     # ----------------------------------------------------------------------------------------- history
     def clear_history(self):
         self.result = None
@@ -645,6 +673,41 @@ class OptPanel(QWidget):
         for it in res.iterations:
             self.add_iteration(it)
         self.hist.selectRow(applied)
+        self.show_leverage(res)
+
+    def show_leverage(self, res: OptResult):
+        """Each varied parameter's leverage on the fitted quantities at the start of the run (tooltip; a parameter
+        that barely acts is greyed)."""
+        lev = getattr(res, "leverage", None) or {}
+        if not lev:
+            return
+        from .optimize import DEAD_LEVERAGE
+        top = max(lev.values()) or 1.0
+        partners: Dict[str, List[str]] = {}
+        for a, b, _ in getattr(res, "collinear", []):
+            partners.setdefault(a, []).append(b)
+            partners.setdefault(b, []).append(a)
+        for i, r in enumerate(self._rows):
+            item = self.var_table.item(i, 1)
+            if item is None:
+                continue
+            x = lev.get(r.symbol)
+            if x is None:
+                item.setToolTip("")
+                item.setForeground(QBrush())
+                continue
+            tip = (f"Leverage {x:.3g}: moving it by its per-iteration limit moves the fitted quantities by about "
+                   f"{x:.3g} tolerances ({x / top * 100:.0f}% of the strongest parameter), at the start of the "
+                   f"last run.")
+            dead = x <= DEAD_LEVERAGE * top
+            if dead:
+                tip += "\nIt barely acts on these targets: varying it only adds freedom to drift."
+            if r.symbol in partners:
+                tip += ("\nActs almost exactly like " + ", ".join(partners[r.symbol]) + " on these targets: the "
+                        "targets cannot tell them apart, so fitting both lets them drift to large opposite values. "
+                        "Untick one, or add a target at another temperature.")
+            item.setToolTip(tip)
+            item.setForeground(QBrush(QColor(150, 150, 150)) if dead else QBrush())
 
     def selected_iteration(self) -> int:
         rows = self.hist.selectionModel().selectedRows()

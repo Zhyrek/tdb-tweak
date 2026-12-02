@@ -22,6 +22,7 @@ override.  The default floors correspond to about 50 kJ/mol at 1000 K.
 from __future__ import annotations
 
 import copy
+import itertools
 import math
 import threading
 import time
@@ -130,6 +131,30 @@ class OptResult:
     holds: List[InvariantTarget] = field(default_factory=list)
     artifacts: List = field(default_factory=list)          # artifacts.Finding after the run
     linear: Optional[Dict] = None                          # jacobian_only: the linear model (see linear_step)
+    leverage: Dict[str, float] = field(default_factory=dict)   # see sensitivity()
+    collinear: List[Tuple[str, str, float]] = field(default_factory=list)
+
+
+DEAD_LEVERAGE = 0.02      # below this share of the largest leverage a parameter barely acts on the fitted quantities
+COLLINEAR_COS = 0.98      # two parameters whose effects are this parallel cannot be told apart by the targets
+
+
+def sensitivity(J: np.ndarray, names: Sequence[str]):
+    """From the scaled Jacobian at the start (residuals in tolerances per one per-iteration limit of change):
+    each parameter's leverage, the norm of its column (how many tolerances the fitted quantities move when it moves
+    by its limit), and the pairs whose columns are nearly parallel, |cos| > COLLINEAR_COS (they act the same way,
+    so fitting both lets them drift to large opposite values, e.g. a and b of one term against one isotherm)."""
+    J = np.nan_to_num(np.asarray(J, dtype=float))
+    lev = np.linalg.norm(J, axis=0)
+    leverage = {n: float(x) for n, x in zip(names, lev)}
+    pairs = []
+    top = float(lev.max()) if len(lev) else 0.0
+    live = [j for j in range(len(names)) if top > 0 and lev[j] > DEAD_LEVERAGE * top]
+    for a_, b_ in itertools.combinations(live, 2):
+        c = abs(float(J[:, a_] @ J[:, b_])) / (lev[a_] * lev[b_])
+        if c > COLLINEAR_COS:
+            pairs.append((names[a_], names[b_], c))
+    return leverage, pairs
 
     @property
     def target(self) -> InvariantTarget:
@@ -1415,9 +1440,11 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
                 rows.append((ti, GEOM_KEY, GEOM_TOL, 0.0))
         linear = dict(names=names, p0=p.copy(), lim=lim, J=J, r0=r.copy(), rows=rows, n_user=len(targets),
                       floors=floors, centre=centre, wn=wn, max_total=settings.max_total)
+        lev, col = sensitivity(J, names)
         return OptResult(hist, True, "linearised", time.perf_counter() - t0, targets, list(variables), holds,
-                         linear=linear)
+                         linear=linear, leverage=lev, collinear=col)
     lam = 1e-3
+    lev, col = {}, []
     converged = target_max(r) <= 1.0
     message = "already within tolerance" if converged else ""
     try:
@@ -1442,6 +1469,8 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
                 if out is None:
                     continue
                 J[:, j] = (residuals(out) - r) / (h / lim[j])
+            if it == 1:
+                lev, col = sensitivity(J, names)
             if not np.any(J):
                 message = "the targets do not respond to the chosen parameters"
                 break
@@ -1547,7 +1576,8 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
         set_values({**values, **dict(zip(names, p))})
     if holds:
         message += f" — {len(holds)} other features held"
-    return OptResult(hist, converged, message, time.perf_counter() - t0, targets, list(variables), holds)
+    return OptResult(hist, converged, message, time.perf_counter() - t0, targets, list(variables), holds,
+                     leverage=lev, collinear=col)
 
 
 def linear_step(lin: Dict, wanted: Dict[Tuple[int, str], float]):

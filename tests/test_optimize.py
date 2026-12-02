@@ -45,6 +45,7 @@ def test_moves_eutectic_to_target_and_full_map_agrees(setup):
     tgt = InvariantTarget(PHASES, 1004.84, T_target=980.0, x_target={"LIQUID": 0.22})
     res = optimize_invariant(e, REQ, d.parameter_values(), variables, tgt, OptSettings(max_iter=10))
     assert res.converged, res.message
+    assert set(res.leverage) == {v.name for v in variables} and max(res.leverage.values()) > 0
     last = res.iterations[-1]
     assert abs(last.T - 980.0) <= 1.0 and abs(last.x["LIQUID"] - 0.22) <= 0.001
     vals = d.parameter_values()
