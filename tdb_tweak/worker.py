@@ -87,6 +87,9 @@ class _Worker(QObject):
             elif kind == "thermo":
                 from .thermo import property_curves
                 out = property_curves(self.engine, request, values, args["T"], args["output"], args["datasets"])
+            elif kind == "reactions":
+                from .reactions import classify
+                out = classify(self.engine, request, values, args["result"])
             elif kind == "tidy":
                 from .tidy import check
                 out = check(self.engine, args["requests"], values, args["changes"], args.get("zpf"),

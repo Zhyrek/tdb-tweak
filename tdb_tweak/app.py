@@ -182,6 +182,7 @@ class MainWindow(QMainWindow):
         self.runner.task_ready.connect(self._on_task)
         self._plot_windows: List = []
         self._task_owner: Dict[int, object] = {}
+        self._task_callbacks: Dict[int, object] = {}        # task id -> function of the result (str: an error)
         self._plots_timer = QTimer(self)
         self._plots_timer.setSingleShot(True)
         self._plots_timer.setInterval(300)
@@ -496,6 +497,7 @@ class MainWindow(QMainWindow):
         self.ghost_act.setCheckable(True)
         self.ghost_act.setChecked(True)
         self._act(vm, "Check for Artifacts", self.check_artifacts)
+        self._act(vm, "Invariant Reactions…", self.show_reactions)
         self._act(vm, "Export Figure…", self.export_figure)
         hm = mb.addMenu("&Help")
         self._act(hm, "Keyboard Shortcuts", self.show_shortcuts, QKeySequence("F1"))
@@ -1246,6 +1248,10 @@ class MainWindow(QMainWindow):
             self._submit_plot(w)
 
     def _on_task(self, tid: int, result):
+        cb = self._task_callbacks.pop(tid, None)
+        if cb is not None:
+            cb(result)
+            return
         win = self._task_owner.pop(tid, None)
         if win is None or win not in self._plot_windows:
             return
@@ -2328,6 +2334,85 @@ class MainWindow(QMainWindow):
         lay.addWidget(bb)
         dlg.resize(820, 560)
         dlg.exec()
+
+    # ----------------------------------------------------------------------------------- invariant reactions
+    def show_reactions(self):
+        """Diagram ▸ Invariant Reactions: the reactions and congruent points of the current map in a table."""
+        view = self.current_view()
+        if self.doc is None:
+            return
+        if view.kind not in ("binary", "ternary"):
+            QMessageBox.information(self, "Invariant reactions", "Binary diagrams and ternary isothermal sections "
+                                                                 "only.")
+            return
+        res = self._result_for_display(view)
+        if res is None:
+            QMessageBox.information(self, "Invariant reactions", "Map this diagram first (F5).")
+            return
+        if view.kind == "binary" and res.invariants:
+            vals = self.doc.parameter_values()
+            tid = self.runner.submit_task("reactions", self.doc.compute_text(), list(vals), vals, res.request,
+                                          {"result": res})
+            self._task_callbacks[tid] = lambda out: self._reactions_dialog(
+                view, res, None if isinstance(out, str) else out)
+            self.statusBar().showMessage("classifying the reactions…", 3000)
+        else:
+            self._reactions_dialog(view, res, None)
+
+    def _reactions_dialog(self, view, res, classes):
+        from PyQt6.QtWidgets import QTableWidget, QTableWidgetItem
+        from . import reactions as R
+        tu = self.t_unit.currentText()
+        ghost = self._ghost_result(res.request)
+        src = self._ghost_source(res.request)
+        table = R.rows(view, res, classes, ghost, tu)
+        heads = list(R.HEADERS)
+        heads[1] = "Reaction (on cooling)" if view.kind == "binary" else "Phases"
+        heads[2] = f"T ({tu})"
+        unit = view.x_unit
+        heads[3] = f"Compositions ({unit} {view.elements[1].capitalize()})" if view.kind == "binary" else \
+            f"Compositions ({unit})"
+        if ghost is not None and view.kind == "binary":
+            heads[4] = f"ΔT vs {src[3] if src else 'ghost'} (K)"
+        else:
+            heads, table = heads[:4], [r[:4] for r in table]
+        current = self.cache.get(self._current_key(), self._stamp()) is res if self._current_key() else False
+        dlg = QDialog(self)
+        system = "-".join(e.capitalize() for e in view.elements)
+        dlg.setWindowTitle(f"Invariant reactions — {system}" +
+                           (f" at {float(U.t_from_K(res.request.temperature, tu)):.6g} {tu}"
+                            if view.kind == "ternary" else ""))
+        lay = QVBoxLayout(dlg)
+        notes = []
+        if not table:
+            notes.append("No invariant reactions or congruent points on this map.")
+        if not current:
+            notes.append("From the last map of this diagram: the values have changed since (F5 to update).")
+        if view.kind == "binary" and classes is None and res.invariants:
+            notes.append("The reaction types could not be worked out.")
+        if notes:
+            lay.addWidget(QLabel("\n".join(notes)))
+        t = QTableWidget(len(table), len(heads))
+        t.setHorizontalHeaderLabels(heads)
+        for i, row in enumerate(table):
+            for j, c in enumerate(row):
+                t.setItem(i, j, QTableWidgetItem(c))
+        t.verticalHeader().setVisible(False)
+        t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.resizeColumnsToContents()
+        t.horizontalHeader().setStretchLastSection(True)
+        lay.addWidget(t)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        for label, fn in (("Copy (tab-separated)", R.to_tsv), ("Copy as Markdown", R.to_markdown)):
+            b = bb.addButton(label, QDialogButtonBox.ButtonRole.ActionRole)
+            b.clicked.connect(lambda _=False, f=fn: QApplication.clipboard().setText(f(heads, table)))
+        bb.rejected.connect(dlg.close)
+        lay.addWidget(bb)
+        dlg.resize(900, 140 + 26 * max(3, len(table)))
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._reactions_dlg = dlg
+        dlg.show()
+        return dlg, heads, table
 
     def open_log_folder(self):
         from PyQt6.QtCore import QUrl

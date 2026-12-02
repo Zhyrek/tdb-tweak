@@ -106,6 +106,18 @@ Run the tests with `.venv/bin/python -m pytest`.
       rejects steps that push a parameter past its range.
     A ternary scan covers the inside of the triangle and its three binary edges. The scan also runs automatically
     after every optimization, and the optimizer rejects steps that create a new artifact.
+  * **Diagram ▸ Invariant Reactions…** lists the invariant reactions and congruent points of the current map,
+    hottest first: type, reaction on cooling, temperature and every phase's composition (in the display units).
+    * **Binary three-phase reactions** are classified from the map itself: the boundary lines of the two outer
+      phases start at the reaction and run either up (peritectic-type: they react to form the middle phase) or down
+      (eutectic-type: the middle phase decomposes). Where the map does not tell, equilibria just above and below the
+      reaction decide. The liquids among the phases then name it: eutectic, monotectic, eutectoid, metatectic,
+      peritectic, syntectic or peritectoid. Congruent points are congruent melting or a congruent transformation.
+    * **On a ternary isothermal section** the three-phase fields are listed with their corner compositions.
+    * **ΔT column** (binaries): with the checkpoint ghost or a comparison TDB shown, each reaction's temperature
+      minus the same reaction's there.
+    * **Copy (tab-separated)** pastes into a spreadsheet; **Copy as Markdown** into notes. A reaction found more than
+      once by the mapper is listed once.
   * **Global-min pdens** is the sampling density of mapping's global-minimum check, which takes most of the mapping
     time. Lowering it is faster but can miss phases.
   * **Solver:** pycalphad's solver, column generation, or **auto (fastest)**, the default when pycalphad-cg is
