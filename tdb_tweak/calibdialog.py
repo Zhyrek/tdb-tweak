@@ -181,6 +181,9 @@ class CalibrationDialog(QDialog):
         self.cal = cal
         self._selected = 0
         self._building = False
+        # a new calibration's bounds come from the diagram (its units): a unit change converts them until the user
+        # types a value; an existing calibration's values were read off the image, so a unit change relabels them
+        self._prefilled = not any(p.placed for p in cal.points)
 
         self.view = ImageView()
         self.view.set_image(image_path)
@@ -376,11 +379,56 @@ class CalibrationDialog(QDialog):
         c.section_T_K = None if T is None else float(U.t_to_K(T, old_unit))
         if c.section_T_K is not None and old_unit != c.t_unit:
             self.sec_T.setText(f"{float(U.t_from_K(c.section_T_K, c.t_unit)):.6g}")
-        c.x_unit = self.x_unit.currentText()
+        old_x, c.x_unit = c.x_unit, self.x_unit.currentText()
+        if (old_unit != c.t_unit or old_x != c.x_unit) and self._prefilled:
+            self._convert_values(old_unit, old_x)
         vals = [_f(w.text()) for w in self.b]
         if all(v is not None for v in vals):
+            if any(abs(v - o) > 1e-6 * max(1.0, abs(o)) for v, o in zip(vals, c.bounds)):
+                self._prefilled = False                   # typed by the user: read off the image, in its units
+            self._follow_bounds(c.bounds, vals)
             c.bounds = vals
         c.perspective = self.persp.isChecked()
+
+    def _convert_values(self, old_t: str, old_x: str):
+        """While the bounds and point values are still the ones filled in from the diagram (in its units), a changed
+        unit converts them, so they keep their meaning when the image's units are then chosen.  Once the user has
+        typed a value (read off the image) a unit change only relabels.  Temperatures convert between K/°C/°F and
+        compositions between % and fraction; at.% <-> wt.% is left as it is (not linear)."""
+        c = self.cal
+        tern = c.kind == "ternary"
+
+        def t(v):
+            return None if v is None else float(U.t_from_K(U.t_to_K(v, old_t), c.t_unit))
+
+        f = U.scale(c.x_unit) / U.scale(old_x) if U.is_mass(old_x) == U.is_mass(c.x_unit) else 1.0
+
+        def x(v):
+            return None if v is None else v * f
+
+        vals = [_f(w.text()) for w in self.b]
+        conv = [x, x, x, x] if tern else [x, x, t, t]
+        for w, v, fn in zip(self.b, vals, conv):
+            if v is not None:
+                w.setText(f"{fn(v):.6g}")
+        c.bounds = [fn(v) for v, fn in zip(c.bounds, conv)]
+        for p in c.points:
+            p.a = x(p.a)
+            p.b = x(p.b) if tern else t(p.b)
+
+    def _follow_bounds(self, old: Sequence[float], new: Sequence[float]):
+        """Axis points that sit on a bound (as placed by frame detection or "Values from bounds") follow it when
+        the bound is edited, so the frame corners and the axis range cannot drift apart."""
+        if self.cal.mode != "axes" or self.cal.kind == "ternary":
+            return
+        for p in self.cal.points:
+            i = {"x1": 0, "x2": 1, "y1": 2, "y2": 3}.get(p.role)
+            if i is None:
+                continue
+            attr = "a" if i < 2 else "b"
+            v = getattr(p, attr)
+            if v is not None and abs(v - old[i]) <= 1e-9 * max(1.0, abs(old[i])):
+                setattr(p, attr, new[i])
 
     def _on_form(self, *a):
         if self._building:
@@ -459,6 +507,7 @@ class CalibrationDialog(QDialog):
             return
         p = self.cal.points[item.row()]
         v = _f(item.text())
+        self._prefilled = False
         if item.column() == 2:
             p.a = v
         elif item.column() == 3:

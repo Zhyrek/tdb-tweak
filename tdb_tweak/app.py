@@ -387,7 +387,8 @@ class MainWindow(QMainWindow):
         arow = QHBoxLayout()
         arow.addWidget(QLabel("Opacity"))
         arow.addWidget(self.alpha)
-        note = QLabel("Checking an image switches the diagram to its type, elements and units. "
+        note = QLabel("Checking an image switches the diagram to its type and elements; it is drawn in the "
+                      "diagram's temperature unit (at.% vs wt.% switches the composition unit). "
                       "Calibrations are also saved next to the image (*.tdbtweak.json).")
         note.setWordWrap(True)
         note.setStyleSheet("color:#666;")
@@ -1154,11 +1155,7 @@ class MainWindow(QMainWindow):
             c = e.cal
             if not self._image_on_view(c, view):
                 continue
-            if c.kind != "ternary" and c.t_unit != view.t_unit:
-                skipped.append(os.path.basename(c.image_path))
-                continue
-            if U.is_mass(c.x_unit) != U.is_mass(view.x_unit) or \
-                    (c.kind != "ternary" and U.scale(c.x_unit) != U.scale(view.x_unit)):
+            if U.is_mass(c.x_unit) != U.is_mass(view.x_unit):      # at.% <-> wt.% is not a linear change
                 skipped.append(os.path.basename(c.image_path))
                 continue
             try:
@@ -1166,9 +1163,16 @@ class MainWindow(QMainWindow):
             except Exception as ex:
                 self._log(f"image {c.image_path}: {ex}")
                 continue
+            if c.kind != "ternary":
+                # temperature (K/°C/°F) and % vs fraction are linear changes: the image is drawn in the diagram's
+                x0, x1, y0, y1 = extent
+                f = U.scale(view.x_unit) / U.scale(c.x_unit)
+                y0, y1 = (float(U.t_from_K(U.t_to_K(y, c.t_unit), view.t_unit)) for y in (y0, y1))
+                extent = (x0 * f, x1 * f, y0, y1)
             out.append((arr, extent, c.alpha))
         if skipped:
-            self.statusBar().showMessage("Not shown (units differ from the diagram's): " + ", ".join(skipped), 8000)
+            self.statusBar().showMessage("Not shown (at.% vs wt.%: switch the composition unit to see): "
+                                         + ", ".join(skipped), 8000)
         return out
 
     # ----------------------------------------------------------------------------------- marked data points
@@ -1918,7 +1922,8 @@ class MainWindow(QMainWindow):
             self.replot()
 
     def _apply_image_setup(self, cal: Calibration):
-        """Switch the diagram to the image's type, elements and units."""
+        """Switch the diagram to the image's type and elements (and to wt.% / at.% if the image uses the other;
+        temperature units and % vs fraction are converted when the image is drawn)."""
         missing = [e for e in cal.elements if e not in self.subsystem]
         if missing:
             self.statusBar().showMessage(f"The image needs elements {missing} that are not in the edited set", 8000)
@@ -1932,13 +1937,12 @@ class MainWindow(QMainWindow):
             c.blockSignals(True)
             c.setCurrentText(e)
             c.blockSignals(False)
-        if cal.kind != "ternary":
-            self.t_unit.setCurrentText(cal.t_unit)
-        elif cal.section_T_K is not None:
+        if cal.kind == "ternary" and cal.section_T_K is not None:
             self.tsec.blockSignals(True)
             self.tsec.setValue(float(U.t_from_K(cal.section_T_K, self.t_unit.currentText())))
             self.tsec.blockSignals(False)
-        self.x_unit.setCurrentText(cal.x_unit)
+        if U.is_mass(cal.x_unit) != U.is_mass(self.x_unit.currentText()):   # the T unit and % vs fraction convert
+            self.x_unit.setCurrentText(cal.x_unit)
         self._view_key = None
         self._on_elements_changed()
 

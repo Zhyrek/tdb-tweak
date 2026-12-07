@@ -151,9 +151,15 @@ Run the tests with `.venv/bin/python -m pytest`.
     * **Frame detection:** for binary and isopleth images, the plot frame is found automatically, even when the
       image is slightly rotated or sheared. The four axis points are placed on its corners, with the axis bounds as
       their values, so you only check them. Markers can be dragged, and "Detect frame" runs the detection again.
+    * **Units in the dialog.** A new image's bounds start as the diagram's ranges, in the diagram's units. Choosing
+      the image's units converts them (and the axis-point values), so a 300–2000 K image on a °C diagram starts at
+      300–2000 K. Once you type a value, a unit change only relabels the values, because typed values are read off
+      the image. Axis points that sit on a bound follow it when you edit the bound.
     * Calibrations are saved next to the image as `*.tdbtweak.json` and in the project.
-    * Checking an image switches the diagram to its type, elements and units. **Fit ranges to image** maps only the
-      window the image shows, which is faster.
+    * Checking an image switches the diagram to its type and elements. Images are drawn in the diagram's units:
+      a K image sits correctly on a °C or °F diagram, and an at.% image on a mole-fraction one. Only at.% vs wt.%
+      cannot be converted, so checking a wt.% image switches the diagram to wt.% (and back for an at.% one).
+      **Fit ranges to image** maps only the window the image shows, which is faster.
     * **Ternary images belong to one isothermal section.** An image added while a section is shown is drawn on that
       section only (its temperature is in the calibration dialog; empty means every section). Checking it switches to
       its section, and images of other diagrams or sections are greyed in the list.
