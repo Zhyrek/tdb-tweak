@@ -18,7 +18,14 @@ The first run creates a private environment (`.venv`) next to the launcher and i
 few minutes and needs internet. Later runs start the program directly. `--update` pulls the latest version first
 (for a git clone) and `--reinstall` repeats the installation. On Windows the program runs without a console window.
 Errors are written to `tdb-tweak.log`; Help ▸ Open Log Folder opens its folder. Help ▸ Keyboard Shortcuts (F1) lists
-every key and mouse gesture.
+every key and mouse gesture. Help ▸ About shows the version, git commit and folder that is running.
+
+**Cloning or pulling from Cygwin, running on Windows.** Cygwin writes Unix-style permissions onto the files it
+creates, which can keep Windows programs from reading them. `tdb-tweak.bat` therefore gives the program's own files
+(not `.venv` or `.git`) the normal permissions of their folder again at every start, and sets `core.fileMode = false`
+in the clone (as Git for Windows does), so the reset does not show up as local changes that block the next pull. To
+stop Cygwin writing these permissions anywhere, mount the drives with `noacl` in Cygwin's `/etc/fstab`:
+`none /cygdrive cygdrive binary,noacl,posix=0,user 0 0` (then restart every Cygwin window).
 
 By hand:
 
