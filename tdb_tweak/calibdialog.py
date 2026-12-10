@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, Q
                              QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import units as U
+from .screenfit import fit_to_screen
 from .calibration import CalPoint, Calibration, apply, detect_frame, place_from_frame
 
 KINDS = [("binary", "Binary T–x"), ("ternary", "Ternary isothermal section"), ("isopleth", "Isopleth (T–x)")]
@@ -170,7 +171,7 @@ class CalibrationDialog(QDialog):
                  kind: str = "binary", diagram_elements: Optional[Sequence[str]] = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Calibrate {os.path.basename(image_path)}")
-        self.resize(1300, 820)
+        fit_to_screen(self, 1300, 820)
         self.elements = [e.upper() for e in elements]
         if cal is None:
             cal = Calibration(image_path, kind=kind)

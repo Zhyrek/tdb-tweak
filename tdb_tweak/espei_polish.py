@@ -216,7 +216,8 @@ class EspeiDialog(QDialog):
         self._remember()
         self.workdir = tempfile.mkdtemp(prefix="tdbtweak-espei-")
         with open(os.path.join(self.workdir, "start.tdb"), "w", encoding="utf-8") as f:
-            f.write(self.tdb_text)
+            from .tdbmodel import pycalphad_text
+            f.write(pycalphad_text(self.tdb_text))         # (read by ESPEI through pycalphad)
         cfg = self.config(self.workdir)
         src = self.datasets_folder()
         note = ""

@@ -224,9 +224,12 @@ class ParamPanel(QWidget):
         self.sort_combo = QComboBox()
         self.sort_combo.addItems(SORT_MODES)
         self.sort_combo.setCurrentIndex(1)
-        self.show_nonvv = QCheckBox("Non-VV coefficients")
+        self.sort_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.sort_combo.setMinimumContentsLength(12)
+        self.sort_combo.setToolTip("Sort order of the table")
+        self.show_nonvv = QCheckBox("Non-VV")
         self.show_nonvv.setToolTip("Show plain numbers of PARAMETER expressions (not ESPEI VV symbols)")
-        self.show_lower = QCheckBox("Lower-order parameters")
+        self.show_lower = QCheckBox("Lower-order")
         self.show_lower.setToolTip("Show parameters of sub-systems (unaries/binaries of a ternary); "
                                    "they are highlighted red")
         self.show_lower.setChecked(True)
@@ -262,6 +265,7 @@ class ParamPanel(QWidget):
         self.table.setColumnWidth(2, 150)
         self.table.setAlternatingRowColors(True)
         self.count_label = QLabel("")
+        self.count_label.setWordWrap(True)
 
         top = QHBoxLayout()
         top.addWidget(self.subsystem_btn)

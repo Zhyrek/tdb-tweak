@@ -90,6 +90,10 @@ class _Worker(QObject):
             elif kind == "reactions":
                 from .reactions import classify
                 out = classify(self.engine, request, values, args["result"])
+            elif kind == "profile":
+                from .optimize import optimize_invariant
+                out = optimize_invariant(self.engine, request, values, args["variables"], args["targets"],
+                                         args["settings"], cancel=args.get("cancel")).profile
             elif kind == "tidy":
                 from .tidy import check
                 out = check(self.engine, args["requests"], values, args["changes"], args.get("zpf"),
@@ -124,8 +128,10 @@ class _Worker(QObject):
             variables, target, settings = spec
             res = optimize_invariant(self.engine, request, values, variables, target, settings, cancel=ev,
                                      progress=lambda it: self.opt_progress.emit(job, it))
-            # what else might the new parameters have broken?
+            # what else might the new parameters have broken?  (not after an error profile: nothing changed)
             try:
+                if res.profile is not None or res.linear is not None:
+                    raise _NoScan()
                 from .artifacts import scan
                 final = dict(values)
                 final.update(res.iterations[-1].values)
@@ -135,6 +141,8 @@ class _Worker(QObject):
                 res.artifacts = []
                 for els, rq in systems.items():
                     res.artifacts += scan(self.engine, els, final, phases=rq.phases)
+            except _NoScan:
+                pass
             except Exception as ex:
                 res.artifacts = []
                 res.message += f" (artifact scan failed: {ex})"
@@ -145,6 +153,10 @@ class _Worker(QObject):
             self.failed.emit(job, f"{type(ex).__name__}: {ex}\n\n{traceback.format_exc()}")
         finally:
             self.cancel_events.pop(job, None)
+
+
+class _NoScan(Exception):
+    pass
 
 
 class MapRunner(QObject):
@@ -180,13 +192,15 @@ class MapRunner(QObject):
         self._tid = 0
         self._worker.scan_ready.connect(self.scan_ready)
         self._worker.probe_ready.connect(self.probe_ready)
-        self._worker.opt_progress.connect(lambda j, it: self.opt_progress.emit(it) if j == self._job else None)
+        # bound methods, not lambdas: Qt drops them (and signals already queued for them) when the runner is
+        # deleted with its window, instead of calling into a deleted object
+        self._worker.opt_progress.connect(self._on_opt_progress)
         self._worker.opt_finished.connect(self._on_opt_finished)
         self._worker.progress.connect(self._on_progress)
         self._worker.finished.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._worker.cancelled.connect(self._on_cancelled)
-        self._worker.status.connect(lambda j, s: self.status.emit(s) if j == self._job else None)
+        self._worker.status.connect(self._on_status)
         self._thread.start()
         self._job = 0
         self.running = False
@@ -223,6 +237,14 @@ class MapRunner(QObject):
 
     def submit_scan(self, compute_text: str, param_names, values, request):
         self._submit_scan.emit(compute_text, list(param_names), dict(values), request)
+
+    def _on_opt_progress(self, job, it):
+        if job == self._job:
+            self.opt_progress.emit(it)
+
+    def _on_status(self, job, s):
+        if job == self._job:
+            self.status.emit(s)
 
     def _on_opt_finished(self, job, res):
         if job == self._job:

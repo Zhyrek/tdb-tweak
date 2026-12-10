@@ -192,7 +192,8 @@ class Engine:
             return False
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            self.dbf = Database.from_string(compute_text, fmt="tdb")
+            from .tdbmodel import pycalphad_text
+            self.dbf = Database.from_string(pycalphad_text(compute_text), fmt="tdb")
         self._cache, self._starts = {}, {}
         self._text_hash, self.param_names = h, names
         while len(self._dbs) >= self.MAX_DATABASES:

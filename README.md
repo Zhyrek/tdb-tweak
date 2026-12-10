@@ -37,6 +37,10 @@ Run the tests with `.venv/bin/python -m pytest`.
 
 ## Window
 
+The window fits a 1920×1080 screen with both side panels; it opens sized to the screen. On a smaller screen, hide a
+side panel with Window ▸ Parameters (Ctrl+1) or Window ▸ Overlays (Ctrl+2), or drag it out to float. Panels can
+also be closed with their × and brought back from the Window menu.
+
 * **Parameters (left).** Three columns: symbol, meaning, value.
   * **Meaning.** Phase, parameter and constituents, then the coefficient letter of
     `a + b·T + c·T·ln T + d·T² + e·T³ + f·T⁻¹`. For example, `LIQUID, L1(CU,MG), b` or `CUMG2, G(CU:MG), a`.
@@ -71,7 +75,7 @@ Run the tests with `.venv/bin/python -m pytest`.
     with the optimizer's phase tick boxes and saved in the project.
 * **Diagram (centre).** The diagram types are binary T–x, ternary isothermal section and isopleth (constant x(C)).
   * **Redraw** (F5 or Ctrl+R) maps again. The mapping runs in the background, lines appear as they are traced, and
-    Esc cancels. "Redraw on commit" maps again after every Enter in the table.
+    Esc cancels. Diagram ▸ Redraw on Commit maps again after every Enter in the table.
   * **Fast redraws.** Redraws after nudges and commits start from the previous map's starting points instead of
     searching the axis edges again: about 40 % faster on Cu-Mg and 55 % on the Al-Cr-Ni section. The status line marks
     them "(fast)". A brand-new phase region that touches none of the old starting points could be missed, so F5
@@ -118,9 +122,9 @@ Run the tests with `.venv/bin/python -m pytest`.
       minus the same reaction's there.
     * **Copy (tab-separated)** pastes into a spreadsheet; **Copy as Markdown** into notes. A reaction found more than
       once by the mapper is listed once.
-  * **Global-min pdens** is the sampling density of mapping's global-minimum check, which takes most of the mapping
+  * **pdens** is the sampling density of mapping's global-minimum check, which takes most of the mapping
     time. Lowering it is faster but can miss phases.
-  * **Solver:** pycalphad's solver, column generation, or **auto (fastest)**, the default when pycalphad-cg is
+  * **Solver:** pycalphad's solver, column generation (pycalphad-cg), or **auto**, the default when pycalphad-cg is
     installed. Auto times both solvers on the first map of a diagram and every 30 maps after, and uses the faster.
     On Cu-Mg it chose column generation (0.63 s vs 0.78 s).
 * **Views bar (under the diagram controls).** A row of buttons, one per saved diagram, for the diagrams you keep
@@ -159,7 +163,8 @@ Run the tests with `.venv/bin/python -m pytest`.
     * Checking an image switches the diagram to its type and elements. Images are drawn in the diagram's units:
       a K image sits correctly on a °C or °F diagram, and an at.% image on a mole-fraction one. Only at.% vs wt.%
       cannot be converted, so checking a wt.% image switches the diagram to wt.% (and back for an at.% one).
-      **Fit ranges to image** maps only the window the image shows, which is faster.
+      **Fit to image** (plot toolbar, or Diagram ▸ Fit Ranges to Image) maps only the window the image shows, which
+      is faster.
     * **Ternary images belong to one isothermal section.** An image added while a section is shown is drawn on that
       section only (its temperature is in the calibration dialog; empty means every section). Checking it switches to
       its section, and images of other diagrams or sections are greyed in the list.
@@ -277,7 +282,7 @@ Run the tests with `.venv/bin/python -m pytest`.
     current position as the goal, so it **holds that feature in place**. For example, move the Laves melting point
     while holding the CuMg₂ melting point and the Mg-side eutectic.
   * **Parameters:** "Rows shown in table" uses every VV symbol listed in the parameter table after its filters (for
-    a TDB without VV symbols: every plain coefficient listed); "Selected table rows" uses only the selected rows, VV
+    a TDB without VV symbols: every plain coefficient listed); "Selected rows" uses only the selected rows, VV
     or plain coefficients. Adding a target to an empty list fills in the VV symbols automatically, but never makes
     plain coefficients parameters on its own. Any parameter can be unticked.
   * **Freezing phases:** "Vary parameters of:" has one tick box per phase. Untick a phase, e.g. LIQUID, to freeze
@@ -348,6 +353,21 @@ Run the tests with `.venv/bin/python -m pytest`.
       with almost no leverage are greyed, and pairs that act almost identically on the targets (e.g. a and b of one
       term against a single isotherm) are named under the result: the targets cannot tell them apart, so fitting
       both lets them drift to large opposite values. Untick one, or add a target at another temperature.
+  * **Error vs value** (right-click a parameter in "Parameters to vary"): a window plotting the optimizer's error,
+    Σ (miss / tolerance)² over the targets, held features and fitted data (plus the norm), as that one parameter
+    is swept around its current value with every other value as it is.
+    * One curve per target, one for the held features and one per kind of data, with the total in black. Values
+      where a target cannot be solved (it disappears or changes type) are red crosses on the axis.
+    * Range: ± 0.1 to 10 × the parameter's per-iteration limit (±1 by default), 31 values, then a finer look
+      between the neighbours of the lowest one.
+    * It shows what the single leverage number cannot: where the minimum is, how sharply the targets pin the
+      parameter down (a narrow V) or not at all (flat), kinks where a phase appears, and targets pulling in
+      opposite directions.
+    * Double-click the plot, or right-click ▸ Set … (here / lowest error), to set the parameter there (one undo
+      step). It is a slice, not an uncertainty: the other parameters stay fixed, so a parameter that trades off
+      with another (see "acting alike" above) looks better pinned down than it is.
+    * A sweep is about 30–40 solves of every target (a second or two for one invariant; longer with ZPF data), so it
+      is not recomputed on every edit: the window says when the parameters changed, and Recompute runs it again.
   * **Side effects:** only the targets are constrained. Other features (e.g. a neighbouring eutectic) can still move,
     so add the ones that matter as held targets or use "Hold everything else", and vary only the parameters of the
     phases taking part.
@@ -356,7 +376,7 @@ Run the tests with `.venv/bin/python -m pytest`.
     per system.
   * **Right-click ▸ Mark data point here** records a point read off, for example, a literature image. It's
     interpreted from the nearest computed boundary ("LIQUID boundary of LIQUID + FCC_A1") and collected in a "Marked
-    points" dataset. That dataset is drawn and scored like any ZPF data and saved with "Save marked points…".
+    points" dataset. That dataset is drawn and scored like any ZPF data and saved with "Save marks…" (Data tab).
   * ESPEI's own dataset checker accepts both kinds of file.
 * **Compare with another TDB** (File menu): draws another file, such as a published assessment or an earlier
   version, as the grey ghost instead of the checkpoint. With ZPF data loaded, its score appears next to yours, e.g.

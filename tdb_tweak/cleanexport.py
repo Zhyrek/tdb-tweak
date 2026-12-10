@@ -30,7 +30,8 @@ def compare(text_a: str, text_b: str, elements: Sequence[str]) -> Tuple[float, O
     from pycalphad.core.utils import filter_phases, unpack_species
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        a, b = Database(text_a), Database(text_b)
+        from .tdbmodel import pycalphad_text
+        a, b = Database(pycalphad_text(text_a)), Database(pycalphad_text(text_b))
         comps = sorted({e.upper() for e in elements} | {"VA"})
         species = unpack_species(a, comps)
         phases = filter_phases(a, species)

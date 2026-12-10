@@ -13,6 +13,7 @@ from matplotlib.figure import Figure
 
 from . import units as U
 from .diagram import PhaseColors
+from .screenfit import fit_to_screen
 
 
 def export_figure(parent, fig, default_name: str = "figure.png"):
@@ -30,7 +31,7 @@ class PlotWindow(QWidget):
     def __init__(self, title: str, colors: PhaseColors, parent=None):
         super().__init__(parent, Qt.WindowType.Tool)
         self.setWindowTitle(title)
-        self.resize(720, 520)
+        fit_to_screen(self, 720, 520)
         self.colors = colors
         self.figure = Figure(figsize=(7, 5))
         self.canvas = FigureCanvasQTAgg(self.figure)
@@ -213,3 +214,145 @@ class ThermoWindow(PlotWindow):
         n = len(r["points"])
         self.status.setText(f"{n} data points. Follows your parameter edits." if n else
                             "No data for this property in this system (Data tab). Follows your parameter edits.")
+
+
+SPANS = (0.1, 0.3, 1.0, 3.0, 10.0)
+
+
+class ProfileWindow(PlotWindow):
+    """Error vs value of one optimizer parameter: the optimizer's cost (Σ (miss / tolerance)² over the targets,
+    held features and fitted data, plus the norm) as that parameter alone is swept around its current value, every
+    other parameter as it is.  Shows where the minimum lies, how sharply the targets pin the parameter down and
+    where a target jumps or stops being solvable.  Not recomputed on every edit (a sweep is ~25 solves): it says
+    when the parameters have changed, and Recompute runs it again."""
+    kind = "profile"
+    auto = False
+
+    def __init__(self, label: str, build, apply_value, colors: PhaseColors, parent=None):
+        from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QPushButton
+        super().__init__(f"Error vs value: {label}", colors, parent)
+        self.build = build                    # span (× per-iteration limit) -> (request, args) or an error text
+        self.apply_value = apply_value        # value -> None (sets the parameter, one undo step)
+        self.req = None
+        self.result = None
+        self._cursor_x = None
+        self.span = QComboBox()
+        for s_ in SPANS:
+            self.span.addItem(f"± {s_:g} × max change / iteration", s_)
+        self.span.setCurrentIndex(SPANS.index(1.0))
+        self.span.setToolTip("Range of the sweep around the current value, in the parameter's per-iteration limit "
+                             "(the optimizer's Max Δ / iter)")
+        self.recompute_btn = QPushButton("Recompute")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Range:"))
+        row.addWidget(self.span)
+        row.addStretch(1)
+        row.addWidget(self.recompute_btn)
+        self.layout().insertLayout(1, row)
+        self.refresh = lambda: None           # set by the main window (submits the computation)
+        self.span.currentIndexChanged.connect(lambda *_: self.refresh())
+        self.recompute_btn.clicked.connect(lambda: self.refresh())
+        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
+        self.canvas.mpl_connect("button_press_event", self._on_click)
+
+    def task(self):
+        got = self.build(float(self.span.currentData()))
+        if isinstance(got, str):
+            self.show_error(got)
+            return None
+        self.req, args = got
+        import threading
+        if getattr(self, "_cancel", None) is not None:
+            self._cancel.set()                     # a newer sweep replaces the running one
+        self._cancel = args["cancel"] = threading.Event()
+        self.status.setText("computing… (31 values, each one solve of every target)")
+        return "profile", args
+
+    def closeEvent(self, ev):
+        if getattr(self, "_cancel", None) is not None:
+            self._cancel.set()
+        super().closeEvent(ev)
+
+    def mark_stale(self):
+        if self.result is not None:
+            self.status.setText("<span style='color:#c77700'>Parameters changed since this sweep — "
+                                "Recompute.</span>")
+
+    def _on_motion(self, ev):
+        self._cursor_x = ev.xdata if ev.inaxes else None
+
+    def _on_click(self, ev):
+        if ev.dblclick and ev.inaxes and ev.xdata is not None and ev.button == 1:
+            self.apply_value(float(ev.xdata))
+
+    def _menu(self, pos):
+        m = QMenu(self)
+        pr = self.result
+        if pr is not None:
+            if self._cursor_x is not None:
+                x = float(self._cursor_x)
+                m.addAction(f"Set {pr['name']} to {x:.6g} (here)").triggered.connect(lambda: self.apply_value(x))
+            best = self._best(pr)
+            if best is not None:
+                m.addAction(f"Set {pr['name']} to {best[0]:.6g} (lowest error)").triggered.connect(
+                    lambda: self.apply_value(best[0]))
+            m.addSeparator()
+        m.addAction("Export figure…").triggered.connect(
+            lambda: export_figure(self, self.figure, f"error-vs-{pr['name'] if pr else 'value'}.png"))
+        m.exec(QCursor.pos())
+
+    @staticmethod
+    def _best(pr):
+        tot = np.asarray(pr["total"], dtype=float)
+        if not np.isfinite(tot).any():
+            return None
+        i = int(np.nanargmin(tot))
+        return float(pr["values"][i]), float(tot[i])
+
+    def show_result(self, pr: Dict):
+        self.result = pr
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        xs = np.asarray(pr["values"], dtype=float)
+        tot = np.asarray(pr["total"], dtype=float)
+        ok = np.isfinite(tot)
+        pos = tot[ok & (tot > 0)]
+        log = len(pos) > 1 and pos.max() / max(pos.min(), 1e-12) > 50
+        floor = max(pos.min() * 0.3, 1e-6) if len(pos) else 1e-6
+        palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#17becf",
+                   "#bcbd22", "#7f7f7f"]
+        parts = [(k, np.asarray(v, dtype=float)) for k, v in pr["parts"].items()]
+        def shown(y):                         # log axis: zeros drawn at the floor; nan (unsolvable) stays a gap
+            return np.where(np.isfinite(y) & (y <= 0), floor, y) if log else y
+
+        if len(parts) > 1:
+            for k, (lab, y) in enumerate(parts):
+                ax.plot(xs, shown(y), color=palette[k % len(palette)], lw=1.2, marker=".", ms=3, label=lab)
+        ax.plot(xs, shown(tot), color="black", lw=2.0, marker="o", ms=3.5, label="total", zorder=5)
+        if (~ok).any():
+            ax.scatter(xs[~ok], np.full((~ok).sum(), 0.0), marker="x", color="#b00", s=30, zorder=6,
+                       transform=ax.get_xaxis_transform(), clip_on=False,
+                       label="a target cannot be solved here")
+        ax.axvline(pr["current"], color="#555", ls="--", lw=1.0, label="current value")
+        best = self._best(pr)
+        if best is not None and abs(best[0] - pr["current"]) > 1e-12:
+            ax.axvline(best[0], color="#198754", ls=":", lw=1.2, label="lowest error")
+        if log:
+            ax.set_yscale("log")
+        ax.set_xlim(float(xs.min()), float(xs.max()))
+        ax.set_xlabel(f"{pr['label']}")
+        ax.set_ylabel("error  Σ (miss / tolerance)²")
+        ax.set_title("Only this parameter changes; every other value as it is now", fontsize=9)
+        ax.legend(fontsize=7, frameon=False)
+        self.figure.tight_layout()
+        self.canvas.draw_idle()
+        bad = int((~ok).sum())
+        cur = pr.get("current_total", np.nan)
+        txt = []
+        if best is not None:
+            txt.append(f"current {pr['current']:.6g}: error {cur:.4g}" if np.isfinite(cur) else
+                       f"current {pr['current']:.6g}")
+            txt.append(f"lowest {best[1]:.4g} at {best[0]:.6g} ({(best[0] - pr['current']) / pr['limit']:+.2g} × limit)")
+        if bad:
+            txt.append(f"{bad} of {len(xs)} values unsolvable")
+        self.status.setText("; ".join(txt) + ". Double-click the plot (or right-click) to set the parameter there.")

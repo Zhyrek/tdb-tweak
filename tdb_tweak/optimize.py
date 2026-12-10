@@ -89,6 +89,9 @@ class OptSettings:
     hold_others: bool = False                # hold every other feature of the targets' diagrams in place
     reject_artifacts: bool = True            # reject steps that create new artifacts (artifacts.scan)
     jacobian_only: bool = False              # only linearise at the current values (live drag); no iterations
+    profile: Optional[str] = None            # error vs value: sweep this variable alone (see error_profile)
+    profile_span: float = 1.0                # ... over ± this many of its per-iteration limits
+    profile_steps: int = 31                  # ... in this many values
     fit_zpf: bool = False                    # also minimise the driving forces of ZPF data
     zpf_sigma: float = 1000.0                # J/mol per data point (ESPEI's default ZPF uncertainty)
     zpf_data: list = field(default_factory=list)
@@ -133,6 +136,7 @@ class OptResult:
     linear: Optional[Dict] = None                          # jacobian_only: the linear model (see linear_step)
     leverage: Dict[str, float] = field(default_factory=dict)   # see sensitivity()
     collinear: List[Tuple[str, str, float]] = field(default_factory=list)
+    profile: Optional[Dict] = None                         # settings.profile: the error-vs-value sweep
 
 
 DEAD_LEVERAGE = 0.02      # below this share of the largest leverage a parameter barely acts on the fitted quantities
@@ -1384,6 +1388,11 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
     accept(cur)
     r = residuals(cur)
     n_t = len(r) - (len(cur[1][0]) if fit else 0)
+    if settings.profile is not None:
+        prof = _sweep(settings, variables, names, values, np.array([values[n] for n in names], dtype=float),
+                      cur, all_targets, fit, evaluate, residuals, accept, set_values, cancel)
+        return OptResult([], True, f"error profile of {settings.profile}", time.perf_counter() - t0, targets,
+                         list(variables), holds, profile=prof)
     cont = bool(wn) or fit                        # keep going after the targets are met while the total improves
     start_meta = {lab for lab, _ in metastable(cur)} if settings.check_metastable else set()
 
@@ -1578,6 +1587,96 @@ def optimize_invariant(engine: Engine, req: MapRequest, values: Dict[str, float]
         message += f" — {len(holds)} other features held"
     return OptResult(hist, converged, message, time.perf_counter() - t0, targets, list(variables), holds,
                      leverage=lev, collinear=col)
+
+
+HELD_LABEL = "other features (held)"
+
+
+def _sweep(settings: OptSettings, variables, names, values, p0, cur, all_targets, fit, evaluate, residuals, accept,
+           set_values, cancel) -> Dict:
+    """Error vs value of one variable (settings.profile), every other parameter as it is: the cost the optimizer
+    minimises (Σ r², residuals in tolerances, plus the norm) at evenly spaced values over ± profile_span
+    per-iteration limits, then finer between the neighbours of the lowest one; split by target / held features /
+    data.  Each value is solved from its neighbour's solution, outward from the current value; a value where a
+    target cannot be solved is nan."""
+    j = names.index(settings.profile)
+    var = variables[j]
+    lim = limit_for(var, p0[j], settings)
+    n = max(int(settings.profile_steps), 3) | 1                     # odd: the current value is one of them
+    grid = p0[j] + np.linspace(-1.0, 1.0, n) * settings.profile_span * lim
+    grid[n // 2] = p0[j]
+    groups = []                                                     # (label, residual slice)
+    pos = 0
+    for o, t in zip(cur[0], all_targets):
+        k = len(_residuals(o[0], o[1], t))
+        groups.append((HELD_LABEL if t.hold else target_label(t), slice(pos, pos + k)))
+        pos += k
+    if fit:
+        n_th = len(cur[1][2])
+        n_z = len(cur[1][0]) - n_th
+        if n_z:
+            groups.append(("ZPF data", slice(pos, pos + n_z)))
+        if n_th:
+            groups.append(("thermochemical data", slice(pos + n_z, pos + n_z + n_th)))
+    labels = list(dict.fromkeys(lab for lab, _ in groups))
+    floors = np.array([settings.floors.get(v.basis, OTHER_FLOOR) for v in variables])
+    centre = p0.copy() if settings.norm_center == "start" else np.zeros_like(p0)
+    wn2 = max(settings.norm_weight, 0.0)
+    if wn2:
+        labels.append("norm")
+    got: Dict[float, Optional[Dict[str, float]]] = {}                # value -> {label: Σ r²} (None: unsolvable)
+
+    def point(x: float):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        trial = dict(values)
+        trial[names[j]] = float(x)
+        try:
+            out = evaluate(trial)
+        except Cancelled:
+            raise
+        except Exception:
+            out = None
+        if out is None:
+            got[float(x)] = None
+            return
+        rv = residuals(out)
+        accept(out)
+        row = {lab: 0.0 for lab in labels}
+        for lab, sl in groups:
+            row[lab] += float(rv[sl] @ rv[sl])
+        if wn2:
+            pv = p0.copy()
+            pv[j] = x
+            row["norm"] = wn2 * float(np.sum(((pv - centre) / floors) ** 2))
+        got[float(x)] = row
+
+    def total_of(x):
+        r_ = got.get(float(x))
+        return np.nan if r_ is None else sum(r_.values())
+
+    mid = n // 2
+    try:
+        for i in list(range(mid, n)) + list(range(mid - 1, -1, -1)):
+            if i == mid - 1:
+                accept(cur)                                         # downward from the current state again
+            point(grid[i])
+        # a finer look between the neighbours of the lowest value (the minimum is rarely on the coarse grid)
+        tots = np.array([total_of(x) for x in grid])
+        if np.isfinite(tots).any():
+            b = int(np.nanargmin(tots))
+            lo, hi = grid[max(b - 1, 0)], grid[min(b + 1, n - 1)]
+            fine = [x for x in np.linspace(lo, hi, 14)[1:-1] if float(x) not in got]
+            accept(cur)
+            for x in sorted(fine, key=lambda x: abs(x - p0[j])):
+                point(x)
+    finally:
+        set_values(values)
+    xs = np.array(sorted(got))
+    total = np.array([total_of(x) for x in xs])
+    parts = {lab: np.array([np.nan if got[float(x)] is None else got[float(x)][lab] for x in xs]) for lab in labels}
+    return dict(name=var.name, label=var.label or var.name, values=xs, total=total, parts=parts,
+                current=float(p0[j]), current_total=float(total_of(p0[j])), limit=float(lim))
 
 
 def linear_step(lin: Dict, wanted: Dict[Tuple[int, str], float]):

@@ -31,6 +31,7 @@ from .diagram import PhaseColors, View, draw_all
 from .engine import MapRequest, MapResult, cg_available
 from .optui import OptController
 from .paramtable import ParamPanel
+from .screenfit import ElidedLabel, fit_to_screen
 from .tdbmodel import TDBDocument
 from .views import ResultCache, SavedView, auto_name, request_key, same_diagram, values_stamp
 from .worker import MapRunner
@@ -132,7 +133,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("tdb-tweak")
-        self.resize(1600, 950)
+        fit_to_screen(self, 1600, 950)
         self.settings = QSettings("tdb-tweak", "tdb-tweak")
         self.doc: Optional[TDBDocument] = None
         self.phase_db = None
@@ -196,6 +197,17 @@ class MainWindow(QMainWindow):
         self._autosave_timer.timeout.connect(self.autosave)
         self._autosave_timer.start()
 
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if not self._docks_sized:
+            # side panels: as before on a wide screen, narrower on a 1920 or laptop screen (the diagram keeps the
+            # rest); never below what their contents need
+            self._docks_sized = True
+            W = self.width()
+            pw = max(self.params_dock.minimumSizeHint().width(), min(560, int(W * 0.25)))
+            ow = max(self.overlays_dock.minimumSizeHint().width(), min(540, int(W * 0.24)))
+            self.resizeDocks([self.params_dock, self.overlays_dock], [pw, ow], Qt.Orientation.Horizontal)
+
     # ===================================================================================== UI construction
     def _build_ui(self):
         # --- parameter dock ---
@@ -208,9 +220,10 @@ class MainWindow(QMainWindow):
         dock = QDockWidget("Parameters", self)
         dock.setObjectName("params")
         dock.setWidget(self.params)
-        dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
+        dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+                         | QDockWidget.DockWidgetFeature.DockWidgetClosable)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
-        self.resizeDocks([dock], [560], Qt.Orientation.Horizontal)
+        self.params_dock = dock
 
         # --- diagram controls ---
         self.kind = QComboBox()
@@ -223,25 +236,29 @@ class MainWindow(QMainWindow):
         self.x_unit = QComboBox()
         self.x_unit.addItems(U.X_UNITS)
         self.solver = QComboBox()
-        self.solver.addItem("auto (fastest)", "auto")
-        self.solver.addItem("pycalphad solver", "pycalphad")
-        self.solver.addItem("column generation (pycalphad-cg)", "cg")
+        self.solver.addItem("auto", "auto")
+        self.solver.addItem("pycalphad", "pycalphad")
+        self.solver.addItem("pycalphad-cg", "cg")
         if not cg_available():
             for i in (0, 2):
                 self.solver.model().item(i).setEnabled(False)
             self.solver.setCurrentIndex(1)
             self.solver.setToolTip("pycalphad-cg is not installed: pip install pycalphad-cg (or the [cg] extra)")
         else:
-            self.solver.setToolTip("auto: both solvers are timed on the first map of a diagram (and every 30 maps "
-                                   "after); the faster one is used")
+            self.solver.setToolTip("Solver. auto: both solvers (pycalphad, column generation pycalphad-cg) are "
+                                   "timed on the first map of a diagram (and every 30 maps after); the faster one "
+                                   "is used")
         self.phases_btn = QPushButton("Phases…")
-        self.redraw_btn = QPushButton("Redraw  (F5)")
+        self.redraw_btn = QPushButton("Redraw")
+        self.redraw_btn.setToolTip("Map the diagram with the current values and settings (F5)")
         self.redraw_btn.setStyleSheet("font-weight: bold;")
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setEnabled(False)
-        self.auto_cb = QCheckBox("Redraw on commit")
+        self.auto_cb = QAction("Redraw on Commit", self)      # in the Diagram menu
+        self.auto_cb.setCheckable(True)
         self.auto_cb.setToolTip("Map again each time a value is committed (Enter) in the table")
-        self.state_lbl = QLabel("")
+        self.state_lbl = ElidedLabel("")
+        self._state_tip = ""
 
         self.tmin = _spin(-500, 10000, 300, 50, 2)
         self.tmax = _spin(-500, 10000, 2000, 50, 2)
@@ -260,25 +277,22 @@ class MainWindow(QMainWindow):
         self.pdens.setToolTip("Sampling density of mapping's global-minimum check (pycalphad default 500).\n"
                               "It takes most of the mapping time: lower is faster but may miss phases.")
         self.tielines = QCheckBox("Tie-lines")
-        self.fit_btn = QPushButton("Fit ranges to image")
-        self.fit_btn.setToolTip("Map only the region shown by the visible literature image (faster)")
-        self.reset_view_btn = QPushButton("Reset view")
+        self.t_unit.setToolTip("Temperature unit")
+        self.x_unit.setToolTip("Composition unit")
 
         row1 = QHBoxLayout()
         row1.addWidget(self.kind)
         for lab, c in zip(self.el_label, self.el):
             row1.addWidget(lab)
             row1.addWidget(c)
-        row1.addSpacing(10)
-        row1.addWidget(QLabel("Units:"))
+        row1.addSpacing(8)
         row1.addWidget(self.t_unit)
         row1.addWidget(self.x_unit)
-        row1.addSpacing(10)
+        row1.addSpacing(8)
         row1.addWidget(self.solver)
         row1.addWidget(self.phases_btn)
-        row1.addStretch(1)
-        row1.addWidget(self.state_lbl)
-        row1.addWidget(self.auto_cb)
+        row1.addSpacing(8)
+        row1.addWidget(self.state_lbl, 1)
         row1.addWidget(self.cancel_btn)
         row1.addWidget(self.redraw_btn)
 
@@ -297,13 +311,13 @@ class MainWindow(QMainWindow):
                   self.tsec, self.lbl_x, self.xmin, self.lbl_xto, self.xmax, self.lbl_y, self.ymin, self.lbl_yto,
                   self.ymax, self.lbl_xstep, self.xstep, self.lbl_fixed, self.fixed):
             self.row2.addWidget(w)
-        self.row2.addSpacing(10)
-        self.row2.addWidget(QLabel("Global-min pdens"))
+        self.row2.addSpacing(8)
+        pl = QLabel("pdens")
+        pl.setToolTip(self.pdens.toolTip())
+        self.row2.addWidget(pl)
         self.row2.addWidget(self.pdens)
         self.row2.addWidget(self.tielines)
         self.row2.addStretch(1)
-        self.row2.addWidget(self.fit_btn)
-        self.row2.addWidget(self.reset_view_btn)
 
         self.figure = Figure(figsize=(9, 6))
         self.canvas = FigureCanvasQTAgg(self.figure)
@@ -315,6 +329,11 @@ class MainWindow(QMainWindow):
         self.ab_btn = self.toolbar.addAction(LABELS["both"], self.toggle_ab)
         self.ab_btn.setToolTip("Compare the computed diagram with the literature image: both → image only → "
                                "TDB only (Ctrl+B). Switching reuses the drawn figure; nothing is mapped again.")
+        self.fit_btn = self.toolbar.addAction("Fit to image", self.fit_ranges_to_image)
+        self.fit_btn.setToolTip("Set the mapping ranges to the region shown by the visible literature image "
+                                "(maps faster)")
+        self.reset_view_btn = self.toolbar.addAction("Reset view", self.reset_view)
+        self.reset_view_btn.setToolTip("Back to the full mapped range (Ctrl+0)")
 
         central = QWidget()
         cl = QVBoxLayout(central)
@@ -328,7 +347,9 @@ class MainWindow(QMainWindow):
 
         # --- overlay docks ---
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_images_tab(), "Literature images")
+        self.tabs.setUsesScrollButtons(True)         # (off by default on macOS: the tab bar would set the width)
+        self.tabs.addTab(self._build_images_tab(), "Images")
+        self.tabs.setTabToolTip(0, "Literature images")
         self.tabs.addTab(self._build_zpf_tab(), "Data")
         self.opt = OptController(self)
         self.tabs.addTab(self.opt.panel, "Optimize")
@@ -343,8 +364,10 @@ class MainWindow(QMainWindow):
         odock = QDockWidget("Overlays", self)
         odock.setObjectName("overlays")
         odock.setWidget(self.tabs)
+        odock.setFeatures(dock.features())
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, odock)
-        self.resizeDocks([odock], [540], Qt.Orientation.Horizontal)
+        self.overlays_dock = odock
+        self._docks_sized = False
 
         # --- signals ---
         self.kind.currentIndexChanged.connect(self._on_kind_changed)
@@ -357,8 +380,6 @@ class MainWindow(QMainWindow):
         self.phases_btn.clicked.connect(self.choose_phases)
         self.redraw_btn.clicked.connect(self.redraw)
         self.cancel_btn.clicked.connect(self.runner.cancel)
-        self.fit_btn.clicked.connect(self.fit_ranges_to_image)
-        self.reset_view_btn.clicked.connect(self.reset_view)
         for sp in (self.tmin, self.tmax, self.tstep, self.xmin, self.xmax, self.xstep, self.ymin, self.ymax,
                    self.fixed, self.pdens):
             sp.valueChanged.connect(lambda *_: self._update_state_label())
@@ -407,7 +428,9 @@ class MainWindow(QMainWindow):
         self.zpf_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.zpf_list.customContextMenuRequested.connect(self._data_menu)
         addf, addd, rem, clr = QPushButton("Files…"), QPushButton("Folder…"), QPushButton("Remove"), QPushButton("Clear")
-        save_marked = QPushButton("Save marked points…")
+        addf.setToolTip("Load ESPEI dataset files (ZPF and thermochemical)")
+        addd.setToolTip("Load every ESPEI dataset in a folder")
+        save_marked = QPushButton("Save marks…")
         save_marked.setToolTip("Write the points marked with right-click ▸ Mark data point here as ESPEI ZPF datasets")
         save_marked.clicked.connect(self.save_marked)
         addf.clicked.connect(self.add_zpf_files)
@@ -422,14 +445,18 @@ class MainWindow(QMainWindow):
         self.map_picked_btn.setEnabled(False)
         self.map_picked_btn.clicked.connect(self._map_at_picked)
         row = QHBoxLayout()
-        for b in (addf, addd, rem, clr):
+        for b in (addf, addd, save_marked):
             row.addWidget(b)
         row2 = QHBoxLayout()
-        row2.addWidget(save_marked)
+        row2.addWidget(rem)
+        row2.addWidget(clr)
         row2.addStretch(1)
         trow = QHBoxLayout()
-        trow.addWidget(QLabel("Ternary: show data within ±"))
+        tl = QLabel("Ternary: data within ±")
+        tl.setToolTip("On a ternary section, show the data points whose temperature is within this of the section's")
+        trow.addWidget(tl)
         trow.addWidget(self.zpf_tol)
+        trow.addStretch(1)
         self.zpf_misfit_cb = QCheckBox("Outline points by misfit")
         self.zpf_misfit_cb.setChecked(True)
         self.zpf_misfit_cb.setToolTip("Fill: the phase. Outline: the largest driving force of the point's tie-line with the current parameters "
@@ -441,7 +468,9 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.zpf_list, 2)
         lay.addLayout(trow)
         lay.addWidget(self.zpf_misfit_cb)
-        lay.addWidget(QLabel("Temperatures in the data (double-click to map that section):"))
+        tlab = QLabel("Temperatures in the data (double-click to map that section):")
+        tlab.setWordWrap(True)
+        lay.addWidget(tlab)
         lay.addWidget(self.zpf_temps, 1)
         lay.addWidget(self.map_picked_btn)
         return w
@@ -492,6 +521,8 @@ class MainWindow(QMainWindow):
         a = self._act(vm, "Redraw ", self.redraw, QKeySequence("Ctrl+R"))
         a.setVisible(False)
         self._act(vm, "Cancel Mapping", self.runner.cancel, QKeySequence("Esc"))
+        vm.addAction(self.auto_cb)
+        self._act(vm, "Fit Ranges to Image", self.fit_ranges_to_image)
         self._act(vm, "Reset View", self.reset_view, QKeySequence("Ctrl+0"))
         self._act(vm, "Compare With Image (A/B)", self.toggle_ab, QKeySequence("Ctrl+B"))
         self.ghost_act = self._act(vm, "Show Checkpoint Ghost", self.toggle_ghost, QKeySequence("Ctrl+G"))
@@ -500,6 +531,11 @@ class MainWindow(QMainWindow):
         self._act(vm, "Check for Artifacts", self.check_artifacts)
         self._act(vm, "Invariant Reactions…", self.show_reactions)
         self._act(vm, "Export Figure…", self.export_figure)
+        wm = mb.addMenu("&Window")
+        for d, key in ((self.params_dock, "Ctrl+1"), (self.overlays_dock, "Ctrl+2")):
+            a = d.toggleViewAction()
+            a.setShortcut(QKeySequence(key))
+            wm.addAction(a)
         hm = mb.addMenu("&Help")
         self._act(hm, "Keyboard Shortcuts", self.show_shortcuts, QKeySequence("F1"))
         self._act(hm, "Open Log Folder", self.open_log_folder)
@@ -530,9 +566,17 @@ class MainWindow(QMainWindow):
             from pycalphad import Database
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                phase_db = Database.from_string(doc.compute_text(), fmt="tdb")
+                from .tdbmodel import pycalphad_text
+                phase_db = Database.from_string(pycalphad_text(doc.compute_text()), fmt="tdb")
         except Exception as ex:
-            QMessageBox.critical(self, "Open TDB", f"Could not read {path}:\n{ex}")
+            where = ""
+            if isinstance(ex, SyntaxError) or "<unknown>" in str(ex):
+                try:
+                    bad = doc.bad_expression()
+                except Exception:
+                    bad = None
+                where = f"\n\nThe expression pycalphad cannot read:\n{bad}" if bad else ""
+            QMessageBox.critical(self, "Open TDB", f"Could not read {path}:\n{ex}{where}")
             return False
         self.settings.setValue("last_dir", os.path.dirname(path))
         self.doc, self.phase_db = doc, phase_db
@@ -1030,7 +1074,7 @@ class MainWindow(QMainWindow):
         self.runner.submit(text, list(values.keys()), values, req, zpf=self.zpf, warm=fast and not ghost,
                            thermo=self.thermo)
         self.cancel_btn.setEnabled(True)
-        self.state_lbl.setText(f"<span style='color:#0a58ca'>● mapping{' ' + label if label else ''}…</span>")
+        self._set_state(f"● mapping{' ' + label if label else ''}…", "#0a58ca")
         self._refresh_view_buttons()
         return True
 
@@ -1047,8 +1091,8 @@ class MainWindow(QMainWindow):
 
     def _on_progress(self, res: MapResult):
         label = self._pending[2] if self._pending else ""
-        self.state_lbl.setText(f"<span style='color:#0a58ca'>● mapping{' ' + label if label else ''}… "
-                               f"{res.n_lines} lines, {time.perf_counter() - self._map_started:.1f} s</span>")
+        self._set_state(f"● mapping{' ' + label if label else ''}… "
+                               f"{res.n_lines} lines, {time.perf_counter() - self._map_started:.1f} s", "#0a58ca")
         if request_key(res.request) == self._current_key() and self._pending is not None and self._pending[5] is None:
             self.result = res
             self.replot()
@@ -1085,6 +1129,7 @@ class MainWindow(QMainWindow):
             self.replot()
             self.opt.refresh_invariants()
             self._queue_ghost(res.request)
+            self._state_tip = ""
             if res.zpf is not None or getattr(res, "thermo", None) is not None:
                 self._refresh_zpf_list()
                 tips = []
@@ -1095,7 +1140,7 @@ class MainWindow(QMainWindow):
                 if th is not None and th.worst:
                     tips.append("Worst thermochemical points (σ):\n" + "\n".join(
                         f"{a:8.2f}  {b}" for a, b in th.worst[:6]))
-                self.state_lbl.setToolTip("\n\n".join(tips))
+                self._state_tip = "\n\n".join(tips)
         self._update_state_label(done=msg)
         self._next_in_queue()
 
@@ -1105,7 +1150,7 @@ class MainWindow(QMainWindow):
         self._pending = None
         what = "optimize" if getattr(self.runner, "failed_opt", False) else "mapping"
         self._log(f"{what} failed: " + msg)
-        self.state_lbl.setText(f"<span style='color:#b00'>● {what} failed (see Log)</span>")
+        self._set_state(f"● {what} failed (see Log)", "#b00")
         self.tabs.setCurrentWidget(self.log)
         self._next_in_queue()
 
@@ -1114,7 +1159,7 @@ class MainWindow(QMainWindow):
         self.cancel_btn.setEnabled(False)
         self._pending = None
         self._queue = []
-        self.state_lbl.setText("<span style='color:#888'>● cancelled</span>")
+        self._set_state("● cancelled", "#888")
         self._refresh_view_buttons()
 
     def _on_values_changed(self, needs_rebuild: bool):
@@ -1135,9 +1180,14 @@ class MainWindow(QMainWindow):
             return
         key = self._current_key()
         if key is not None and self.cache.get(key, self._stamp()) is not None:
-            self.state_lbl.setText(f"<span style='color:#198754'>● {done or 'up to date'}</span>")
+            self._set_state(f"● {done or 'up to date'}", "#198754")
         else:
-            self.state_lbl.setText("<span style='color:#c77700'>● not mapped with these settings/values — F5</span>")
+            self._set_state("● not mapped with these settings/values — F5", "#c77700")
+
+    def _set_state(self, text: str, color: str):
+        self.state_lbl.setText(text)
+        self.state_lbl.setStyleSheet(f"color:{color};")
+        self.state_lbl.setToolTip(text + ("\n\n" + self._state_tip if self._state_tip else ""))
 
     # ===================================================================================== plotting
     @staticmethod
@@ -1242,14 +1292,20 @@ class MainWindow(QMainWindow):
     def _submit_plot(self, win):
         if self.doc is None:
             return
-        kind, args = win.task()
+        got = win.task()
+        if got is None:
+            return
+        kind, args = got
         vals = self.doc.parameter_values()
         tid = self.runner.submit_task(kind, self.doc.compute_text(), list(vals), vals, win.req, args)
         self._task_owner[tid] = win
 
     def update_plot_windows(self):
         for w in list(self._plot_windows):
-            self._submit_plot(w)
+            if getattr(w, "auto", True):
+                self._submit_plot(w)
+            else:
+                w.mark_stale()                    # (expensive: recomputed on request)
 
     def _on_task(self, tid: int, result):
         cb = self._task_callbacks.pop(tid, None)
@@ -1752,7 +1808,7 @@ class MainWindow(QMainWindow):
             fut = self.pool.submit(text, list(vals), vals, req, zpf=self.zpf, thermo=self.thermo)
             self._pool_jobs.append((fut, request_key(req), stamp, label))
         self._pool_total = len(self._pool_jobs)
-        self.state_lbl.setText(f"<span style='color:#0a58ca'>● mapping {len(jobs)} views in parallel…</span>")
+        self._set_state(f"● mapping {len(jobs)} views in parallel…", "#0a58ca")
         self._pool_timer.start()
 
     def _poll_pool(self):
@@ -1776,8 +1832,8 @@ class MainWindow(QMainWindow):
         self._refresh_view_buttons()
         if still:
             done = self._pool_total - len(still)
-            self.state_lbl.setText(f"<span style='color:#0a58ca'>● mapping views in parallel… {done}/"
-                                   f"{self._pool_total}</span>")
+            self._set_state(f"● mapping views in parallel… {done}/"
+                                   f"{self._pool_total}", "#0a58ca")
         else:
             self._pool_timer.stop()
             self._update_state_label(done=f"{self._pool_total} views mapped")

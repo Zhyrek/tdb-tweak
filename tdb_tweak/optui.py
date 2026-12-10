@@ -91,6 +91,7 @@ class OptController:
         p.useVisibleRequested.connect(lambda: self.fill_variables(selection=False))
         p.useSelectionRequested.connect(lambda: self.fill_variables(selection=True))
         p.phaseLocksChanged.connect(lambda: self.win.params.model.refresh_values())
+        p.profileRequested.connect(self.error_profile)
         win.params.locksChanged.connect(p.refresh_locks)
         win.runner.opt_progress.connect(self._on_progress)
         win.runner.opt_finished.connect(self._on_finished)
@@ -268,7 +269,7 @@ class OptController:
                     if any(r.kind == "COEF" for r in visible_rows(w.params)):
                         w.statusBar().showMessage(
                             "No VV symbols in this TDB: select the coefficients to vary in the parameter table and "
-                            "press 'Selected table rows' (or 'Rows shown in table' for all of them).", 10000)
+                            "press 'Selected rows' (or 'Rows shown in table' for all of them).", 10000)
                     return
                 rows = [r for r in visible_rows(w.params) if r.kind == "COEF" and r.pname is not None]
         seen, uniq = set(), []
@@ -1165,6 +1166,57 @@ class OptController:
         w.runner.submit_opt(w.doc.compute_text(), list(w.doc.parameter_values()), w.doc.parameter_values(), req,
                             (variables, targets, settings))
         w.cancel_btn.setEnabled(True)
+
+    # error vs value -------------------------------------------------------------------------------------
+    def _profile_inputs(self, row, span: float):
+        """(request, task args) of an error-vs-value sweep of one parameter list row, or an error text."""
+        w = self.win
+        fz, ft = self.panel.fit_zpf.isChecked(), self.panel.fit_thermo.isChecked()
+        data = (fz and any(d.enabled for d in w.zpf)) or (ft and any(d.enabled for d in w.thermo))
+        if w.doc is None or (not self.entries and not data):
+            return ("Add a target first, or load data and tick “Fit the loaded ZPF data” or “Fit the "
+                    "thermochemical data”: the error is theirs.")
+        req = next((e["req"] for e in self.entries if e.get("req") is not None), None) or w.build_request()
+        if req is None:
+            return "No diagram to evaluate on."
+        targets = self.panel.build_targets()
+        empty = [target_label(t) for t in targets
+                 if t.T_target is None and not t.force and not any(v is not None for v in t.x_target.values())]
+        if empty:
+            return "Tick at least one value of: " + ", ".join(empty)
+        if row not in self.panel._rows:
+            return "This parameter is no longer in the list."
+        i = self.panel._rows.index(row)
+        if row.kind == "COEF" and row.rid not in w.doc.live:
+            w.doc.live.add(row.rid)                   # compiled as a parameter (once)
+        settings = self.panel.settings()
+        self._data_settings(settings)
+        settings.profile = row.symbol
+        settings.profile_span = span
+        settings.reject_artifacts = False
+        return req, {"variables": [self._variable(row, self.panel.limit_of_row(i))], "targets": targets,
+                     "settings": settings}
+
+    def error_profile(self, i: int):
+        from .plotwin import ProfileWindow
+        w = self.win
+        if not (0 <= i < len(self.panel._rows)):
+            return
+        row = self.panel._rows[i]
+        label = f"{row.symbol}  {row.meaning()}" if row.kind == "VV" else row.meaning()
+
+        def apply_value(v: float):
+            if w.doc.is_locked(row):
+                w.statusBar().showMessage(f"{label} is locked.", 5000)
+                return
+            v = float(f"{v:.6g}")                    # a value read off a plot: no spurious digits
+            if apply_symbol_values(w.params, {row.symbol: v}, f"set {row.symbol} from its error profile"):
+                self.panel.update_variable_values(w.doc.parameter_values())
+                w.redraw(fast=True)
+
+        win = ProfileWindow(label, lambda span: self._profile_inputs(row, span), apply_value, w.colors, w)
+        win.refresh = lambda: w._submit_plot(win)
+        w._open_plot(win)
 
     def _on_progress(self, it):
         self.panel.add_iteration(it)

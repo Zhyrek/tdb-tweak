@@ -116,6 +116,7 @@ class OptPanel(QWidget):
     useSelectionRequested = pyqtSignal()
     useVisibleRequested = pyqtSignal()
     phaseLocksChanged = pyqtSignal()
+    profileRequested = pyqtSignal(int)       # row of the parameter list: Error vs value…
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -131,10 +132,13 @@ class OptPanel(QWidget):
 
         inner = QWidget()
         lay = QVBoxLayout(inner)
+        lay.setContentsMargins(4, 4, 4, 4)
 
         # --- targets ---
-        g1 = QGroupBox("Targets (binary invariants and congruent points, ternary tie triangles)")
+        g1 = QGroupBox("Targets")
+        g1.setToolTip("Binary invariants and congruent points, ternary tie triangles, forced reactions")
         l1 = QVBoxLayout(g1)
+        l1.setContentsMargins(6, 6, 6, 6)
         hint = QLabel("Right-click an invariant line or a congruent point (◇) of a binary, or inside a tie triangle of "
                       "a ternary section → <i>Optimize…</i> adds it here. Drag its handles to where it should be. "
                       "A target you leave where it is holds that feature in place while the others move. Grey "
@@ -144,9 +148,11 @@ class OptPanel(QWidget):
         add_row = QHBoxLayout()
         self.points_combo = QComboBox()
         self.points_combo.setToolTip("Invariants and congruent points of the current binary map")
+        self.points_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.points_combo.setMinimumContentsLength(10)
         add_btn = QPushButton("Add")
         add_btn.clicked.connect(lambda: self.addRequested.emit(self.points_combo.currentIndex()))
-        add_row.addWidget(QLabel("On this map:"))
+        add_row.addWidget(QLabel("On map:"))
         add_row.addWidget(self.points_combo, 1)
         add_row.addWidget(add_btn)
         self.tgt_table = QTableWidget(0, 4)
@@ -157,7 +163,8 @@ class OptPanel(QWidget):
         self.tgt_table.setMinimumHeight(280)
         self.tgt_table.itemChanged.connect(self._on_item_changed)
         rm_row = QHBoxLayout()
-        rm = QPushButton("Remove selected target")
+        rm = QPushButton("Remove")
+        rm.setToolTip("Remove the selected target")
         clr = QPushButton("Clear all")
         rm.clicked.connect(self._remove_selected)
         clr.clicked.connect(self.clearRequested)
@@ -166,7 +173,10 @@ class OptPanel(QWidget):
         self.export_btn = QPushButton("Export as ESPEI data…")
         self.export_btn.setToolTip("Write the targets (at their wanted positions) as ESPEI ZPF datasets, one per system "
                                    "(first version)")
-        rm_row.addWidget(self.export_btn)
+        rm_row.addStretch(1)
+        ex_row = QHBoxLayout()
+        ex_row.addWidget(self.export_btn)
+        ex_row.addStretch(1)
         tol = QHBoxLayout()
         self.t_tol = _dspin(0.001, 500, 1.0, 3, 0.5, " K")
         self.x_tol = _dspin(0.0001, 10, 0.1, 4, 0.05, " at.%")
@@ -177,17 +187,19 @@ class OptPanel(QWidget):
         l1.addLayout(add_row)
         l1.addWidget(self.tgt_table)
         l1.addLayout(rm_row)
+        l1.addLayout(ex_row)
         l1.addLayout(tol)
         lay.addWidget(g1)
 
         # --- variables ---
         g2 = QGroupBox("Parameters to vary")
         l2 = QVBoxLayout(g2)
+        l2.setContentsMargins(6, 6, 6, 6)
         b = QHBoxLayout()
         vis = QPushButton("Rows shown in table")
         vis.setToolTip("Every VV symbol currently listed in the parameter table (after its filters); for a TDB "
                        "without VV symbols, every coefficient listed")
-        sel = QPushButton("Selected table rows")
+        sel = QPushButton("Selected rows")
         sel.setToolTip("Only the rows selected in the parameter table (VV or plain coefficients)")
         vis.clicked.connect(self.useVisibleRequested)
         sel.clicked.connect(self.useSelectionRequested)
@@ -198,7 +210,10 @@ class OptPanel(QWidget):
         self.var_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.var_table.verticalHeader().setVisible(False)
         self.var_table.setMinimumHeight(140)
-        self.var_table.setToolTip("Max Δ / iter: leave blank for the default limit below, or type an absolute value")
+        self.var_table.setToolTip("Max Δ / iter: leave blank for the default limit below, or type an absolute value."
+                                  "\nRight-click a parameter: Error vs value… (how the error changes as it moves)")
+        self.var_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.var_table.customContextMenuRequested.connect(self._var_menu)
         l2.addLayout(b)
         l2.addWidget(self.var_table)
         self.phase_box = QWidget()
@@ -207,10 +222,15 @@ class OptPanel(QWidget):
         l2.addWidget(self.phase_box)
         lim = QHBoxLayout()
         self.rel = _dspin(0, 100000, 100, 1, 10, " %")
-        lim.addWidget(QLabel("Default max change per iteration:"))
+        ltxt = QLabel("Max change / iteration:")
+        ltxt.setToolTip("The default limit of change per iteration (a parameter's own Max Δ / iter overrides it): "
+                        "this share of the value, but at least the floor below for its coefficient")
+        lim.addWidget(ltxt)
         lim.addWidget(self.rel)
-        lim.addWidget(QLabel("of the value, but at least:"))
+        lim.addWidget(QLabel("of value,"))
+        lim.addStretch(1)
         l2.addLayout(lim)
+        l2.addWidget(QLabel("but at least:"))
         self.floor_edits: Dict[str, QLineEdit] = {}
         floors_row = QGridLayout()
         for k, basis in enumerate(["const", "T", "TLNT", "T2", "T3", "TINV"]):
@@ -226,6 +246,8 @@ class OptPanel(QWidget):
         self.norm = QComboBox()
         self.norm.setEditable(True)
         self.norm.addItems(NORM_PRESETS)
+        self.norm.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.norm.setMinimumContentsLength(5)
         self.norm.setToolTip("Adds weight × Σ ((p − centre) / floor)² to the cost; a target off by one tolerance "
                              "costs 1.\n0.001: almost no effect unless a parameter grows to ~100× its floor.\n"
                              "1: a floor-sized parameter weighs as much as one tolerance.\n"
@@ -234,8 +256,12 @@ class OptPanel(QWidget):
                              "still decreases.")
         self.norm_center = QComboBox()
         self.norm_center.addItem("toward zero", "zero")
-        self.norm_center.addItem("toward the starting values", "start")
-        nrow.addWidget(QLabel("Norm weight"))
+        self.norm_center.addItem("toward start", "start")
+        self.norm_center.setToolTip("toward zero: small parameters; toward start: parameters near the values the run "
+                                    "started from")
+        nl = QLabel("Norm")
+        nl.setToolTip("Norm weight: " + self.norm.toolTip())
+        nrow.addWidget(nl)
         nrow.addWidget(self.norm, 1)
         nrow.addWidget(self.norm_center)
         l2.addLayout(nrow)
@@ -249,18 +275,13 @@ class OptPanel(QWidget):
                                "Unchecked: they are accepted and flagged in the history.")
         it.addWidget(QLabel("Max iterations"))
         it.addWidget(self.max_iter)
-        it.addWidget(self.reject)
-        l2.addLayout(it)
-        hr = QHBoxLayout()
         self.hold_others = QCheckBox("Hold everything else")
         self.hold_others.setToolTip("Every other invariant, congruent point and tie triangle of the targets' diagrams "
                                     "is held where it is (within 5 K / 1 at.%) while the targets move")
         self.max_total = _dspin(0.1, 1000, 5, 1, 1, " × limit")
         self.max_total.setToolTip("Over one run, a parameter moves at most this many per-iteration limits from where "
                                   "it started (stops one parameter from running away when the others barely act)")
-        hr.addWidget(self.hold_others)
-        hr.addStretch(1)
-        dr = QHBoxLayout()
+        dr = QVBoxLayout()
         self.fit_zpf = QCheckBox("Fit the loaded ZPF data")
         self.fit_zpf.setToolTip("Also minimise the driving forces of the loaded (ticked) ZPF datasets of the targets' "
                                 "systems, σ = 1000 J/mol per point. Works without any dragged target too.")
@@ -274,9 +295,9 @@ class OptPanel(QWidget):
         self.reject_art.setToolTip("A step that creates a new artifact (a solid stable far above the melting "
                                    "points, a high-T miscibility gap, a negative heat capacity, ...) is shortened "
                                    "instead; checked with Diagram ▸ Check for Artifacts' scan")
+        dr.addWidget(self.hold_others)
         dr.addWidget(self.fit_zpf)
         dr.addWidget(self.fit_thermo)
-        dr.addStretch(1)
         self.live = QCheckBox("Live drag: parameters follow the handle")
         self.live.setChecked(True)
         self.live.setToolTip("Pressing a handle computes how every target responds to every chosen parameter (about a "
@@ -284,15 +305,17 @@ class OptPanel(QWidget):
                              "and the filled dots show where the feature is predicted to be. Within about one "
                              "per-iteration limit of change it is accurate; beyond, the dots stop following: release "
                              "and press again. One undo step per drag.")
-        dr2 = QHBoxLayout()
-        dr2.addWidget(self.reject_art)
-        dr2.addWidget(self.live)
-        dr2.addStretch(1)
-        hr.addWidget(QLabel("Total change ≤"))
-        hr.addWidget(self.max_total)
-        l2.addLayout(hr)
+        dr.addWidget(self.reject)
+        dr.addWidget(self.reject_art)
+        dr.addWidget(self.live)
+        it.addSpacing(8)
+        tl = QLabel("Total ≤")
+        tl.setToolTip(self.max_total.toolTip())
+        it.addWidget(tl)
+        it.addWidget(self.max_total)
+        it.addStretch(1)
+        l2.addLayout(it)
         l2.addLayout(dr)
-        l2.addLayout(dr2)
         lay.addWidget(g2)
 
         # --- run + history ---
@@ -309,8 +332,10 @@ class OptPanel(QWidget):
         self.status = QLabel("")
         self.status.setWordWrap(True)
         lay.addWidget(self.status)
-        g3 = QGroupBox("Iterations (select one to apply it instead of the last)")
+        g3 = QGroupBox("Iterations")
+        g3.setToolTip("Select an iteration to apply it instead of the last")
         l3 = QVBoxLayout(g3)
+        l3.setContentsMargins(6, 6, 6, 6)
         self.hist = QTableWidget(0, 4)
         self.hist.verticalHeader().setVisible(False)
         self.hist.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -333,7 +358,9 @@ class OptPanel(QWidget):
         self.changes.setMinimumHeight(140)
         l3.addWidget(self.hist)
         l3.addLayout(ab)
-        l3.addWidget(QLabel("Parameter changes at the selected iteration (largest first):"))
+        chl = QLabel("Parameter changes at the selected iteration (largest first):")
+        chl.setWordWrap(True)
+        l3.addWidget(chl)
         l3.addWidget(self.changes)
         lay.addWidget(g3)
         lay.addStretch(1)
@@ -341,6 +368,9 @@ class OptPanel(QWidget):
         sc = QScrollArea()
         sc.setWidgetResizable(True)
         sc.setWidget(inner)
+        # scroll down only: the panel is as wide as its widest row (which sets the dock's minimum width)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sc.setMinimumWidth(inner.minimumSizeHint().width() + sc.verticalScrollBar().sizeHint().width() + 4)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(sc)
@@ -573,6 +603,25 @@ class OptPanel(QWidget):
             it = self.var_table.item(i, 2)
             if it is not None:
                 it.setText(fmt_number(values.get(r.symbol, 0.0)))
+
+    def _var_menu(self, pos):
+        from PyQt6.QtGui import QCursor
+        from PyQt6.QtWidgets import QMenu
+        i = self.var_table.rowAt(pos.y())
+        if not (0 <= i < len(self._rows)):
+            return
+        m = QMenu(self)
+        r = self._rows[i]
+        a = m.addAction(f"Error vs value of {r.symbol if r.kind == 'VV' else r.meaning()}…")
+        a.triggered.connect(lambda: self.profileRequested.emit(i))
+        m.exec(QCursor.pos())
+
+    def limit_of_row(self, i: int) -> Optional[float]:
+        txt = self.var_table.item(i, 3).text().strip() if self.var_table.item(i, 3) is not None else ""
+        try:
+            return float(txt) if txt else None
+        except ValueError:
+            return None
 
     def chosen(self) -> List[Tuple[Row, Optional[float]]]:
         out = []

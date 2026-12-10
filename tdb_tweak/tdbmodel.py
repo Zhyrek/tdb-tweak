@@ -31,6 +31,26 @@ KEYWORDS = [
 ]
 
 VV_RE = re.compile(r"^VV\d+$")
+
+# characters that hand-edited or copied TDB text can carry and that pycalphad's reader trips over
+_ODD_SPACE = re.compile("[\f\v\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]")
+_ZERO_WIDTH = re.compile("[\u200b-\u200d\u2060\ufeff]")
+
+
+def pycalphad_text(text: str) -> str:
+    """The TDB text as pycalphad's reader needs it (the file itself is left as it is):
+
+    * line breaks as ``\n`` only: pycalphad splits lines on ``\n``, so the ``\r`` of Windows (``\r\n``) line
+      endings stays inside an expression that continues on the next line, and Python's expression parser then
+      fails ("unexpected indent (<unknown>, line 2)"); a file with old Mac ``\r`` endings would be one line, the
+      first ``$`` comment hiding the rest;
+    * no byte-order mark or zero-width characters, and form feeds, non-breaking and other Unicode spaces as plain
+      spaces;
+    * the Unicode minus sign (U+2212, from text copied out of a PDF) as ``-``."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _ZERO_WIDTH.sub("", text)
+    text = _ODD_SPACE.sub(" ", text)
+    return text.replace("\u2212", "-")
 # Prefix of the hidden symbols that stand for edited coefficients in the compute database.
 LIVE_PREFIX = "TWKC"
 
@@ -508,7 +528,11 @@ class TDBDocument:
 
     def __init__(self, text: str, path: Optional[str] = None):
         self.path = path
-        self.text = text
+        self.bom = text.startswith("\ufeff")            # a byte-order mark: kept out of the text, written back on save
+        self.text = text[1:] if self.bom else text
+        # parsed from a same-length copy with a Unicode minus as "-" and odd spaces as " ", so positions still point
+        # into the file text (which is written back as it is)
+        text = _ODD_SPACE.sub(" ", _ZERO_WIDTH.sub(" ", self.text)).replace("\u2212", "-")
         self.commands = scan_commands(text)
         self.elements: Dict[str, float] = {}           # element -> mass
         self.species: Dict[str, FrozenSet[str]] = {}
@@ -778,12 +802,33 @@ class TDBDocument:
             text = text.rstrip() + "\n$ tdb-tweak: edited coefficients as symbols" + defs + "\n"
         return text
 
+    def bad_expression(self) -> Optional[str]:
+        """The first FUNCTION / PARAMETER expression pycalphad cannot read as written (its expression parser is
+        Python's: e.g. a stray character or an unbalanced parenthesis), as "COMMAND NAME: “expression” — problem";
+        None when every expression reads.  For pycalphad's terse "invalid syntax (<unknown>, line 1)"."""
+        import ast
+        for c in self.commands:
+            for rg in c.ranges:
+                raw = pycalphad_text(self.text[rg.expr_start:rg.expr_end])
+                raw = " ".join(ln.split("$", 1)[0] for ln in raw.split("\n"))
+                expr = re.sub(r"(?<!\w)(LN|LOG|EXP)(?!\w)", lambda m: m.group(1).lower(),
+                              raw.upper().replace("#", "")).strip().rstrip(";").strip()
+                if not expr:
+                    continue
+                try:
+                    ast.parse(expr)
+                except SyntaxError as ex:
+                    shown = " ".join(expr.split())
+                    shown = shown if len(shown) <= 90 else shown[:87] + "…"
+                    return f"{c.kind} {c.name}: “{shown}” — {ex.msg}"
+        return None
+
     def save(self, path: Optional[str] = None) -> str:
         path = path or self.path
         if not path:
             raise ValueError("no path to save to")
         with open(path, "w", encoding="utf-8", newline="") as f:
-            f.write(self.render())
+            f.write(("\ufeff" if self.bom else "") + self.render())
         return path
 
     def mark_saved(self):
