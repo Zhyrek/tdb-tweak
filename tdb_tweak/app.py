@@ -23,7 +23,7 @@ matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 
-from . import __version__
+from . import build_info
 from . import units as U
 from .calibdialog import CalibrationDialog, load_rgba
 from .calibration import Calibration
@@ -540,7 +540,7 @@ class MainWindow(QMainWindow):
         self._act(hm, "Keyboard Shortcuts", self.show_shortcuts, QKeySequence("F1"))
         self._act(hm, "Open Log Folder", self.open_log_folder)
         self._act(hm, "About", lambda: QMessageBox.about(
-            self, "tdb-tweak", f"tdb-tweak {__version__}\n\nHand-tune TDB parameters against a pycalphad map.\n"
+            self, "tdb-tweak", f"tdb-tweak {build_info()}\n\nHand-tune TDB parameters against a pycalphad map.\n"
                                f"Column generation available: {'yes' if cg_available() else 'no'}"))
 
     def _act(self, menu, text, slot, shortcut=None):
@@ -569,6 +569,9 @@ class MainWindow(QMainWindow):
                 from .tdbmodel import pycalphad_text
                 phase_db = Database.from_string(pycalphad_text(doc.compute_text()), fmt="tdb")
         except Exception as ex:
+            import traceback
+            from . import build_info
+            _file_log(f"could not read {path} (tdb-tweak {build_info()})\n" + traceback.format_exc())
             where = ""
             if isinstance(ex, SyntaxError) or "<unknown>" in str(ex):
                 try:
@@ -576,7 +579,8 @@ class MainWindow(QMainWindow):
                 except Exception:
                     bad = None
                 where = f"\n\nThe expression pycalphad cannot read:\n{bad}" if bad else ""
-            QMessageBox.critical(self, "Open TDB", f"Could not read {path}:\n{ex}{where}")
+            QMessageBox.critical(self, "Open TDB", f"Could not read {path}:\n{ex}{where}\n\n"
+                                 f"tdb-tweak {build_info()}. Details are in {log_path()}.")
             return False
         self.settings.setValue("last_dir", os.path.dirname(path))
         self.doc, self.phase_db = doc, phase_db
